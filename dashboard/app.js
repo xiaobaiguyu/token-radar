@@ -364,3 +364,66 @@
     if (e.key === 'Escape' && dialog.open) dialog.close();
   });
 })();
+
+/*
+ * Keyboard shortcuts for the board, added after the main render loop.
+ *
+ * Two keys only, and both are conveniences rather than features the
+ * board depends on:
+ *   /  moves focus into the search field, the way readers already
+ *      expect from other data tables;
+ *   w  toggles the watchlist-only filter, for checking how the forty
+ *      guaranteed-rankable protocols sit inside the full ranking.
+ *
+ * Neither shortcut fires while the reader is typing in a field, and
+ * neither fires with a modifier held down, so browser and operating
+ * system shortcuts keep working exactly as before. Every lookup is
+ * guarded: if the dashboard markup changes and an element is not
+ * there, the shortcut simply does nothing instead of throwing.
+ */
+(function () {
+  'use strict';
+
+  function isTypingTarget(node) {
+    if (!node) return false;
+    var tag = node.tagName;
+    return (
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      node.isContentEditable === true
+    );
+  }
+
+  function searchField() {
+    return document.querySelector('.controls .field input[type="search"]') ||
+      document.querySelector('.controls .field input');
+  }
+
+  function watchlistToggle() {
+    return document.querySelector('.controls .field input[type="checkbox"]');
+  }
+
+  document.addEventListener('keydown', function (event) {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (isTypingTarget(event.target)) return;
+
+    if (event.key === '/') {
+      var field = searchField();
+      if (field) {
+        event.preventDefault();
+        field.focus();
+        if (typeof field.select === 'function') field.select();
+      }
+      return;
+    }
+
+    if (event.key === 'w' || event.key === 'W') {
+      var toggle = watchlistToggle();
+      if (toggle) {
+        event.preventDefault();
+        toggle.click();
+      }
+    }
+  });
+})();

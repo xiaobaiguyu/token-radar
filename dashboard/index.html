@@ -1,15 +1,60 @@
 <!doctype html>
+<!--
+  Token Radar dashboard shell.
+
+  This file is deliberately almost empty. The board, the filters, the
+  detail drawer and the model panel are all rendered by app.js from
+  the data.js file that main.ts writes next to this dashboard folder.
+  Keeping the shell static means the page works from disk, offline,
+  with no build step and no network request of any kind.
+
+  Load order matters:
+    1. app.css in the head, so the first paint is already styled.
+    2. ../data.js before app.js, because app.js reads window.RADAR
+       the moment it runs and renders nothing without it.
+    3. app.js last, at the end of the body, so the mount point below
+       already exists when the script looks for it.
+-->
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Token Radar: pre-token protocols ranked by implied value</title>
-<link rel="stylesheet" href="app.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta
+    name="description"
+    content="Pre-token DeFi protocols ranked by implied token value, with a farm plan for each one. Offline dashboard built from a sealed DefiLlama snapshot."
+  >
+  <meta name="color-scheme" content="light">
+  <title>Token Radar: pre-token protocols ranked by implied value</title>
+  <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<a class="skip" href="#board">Skip to the board</a>
-<main id="board" tabindex="-1" aria-busy="true"></main>
-<script src="../data.js"></script>
-<script src="app.js"></script>
+  <!-- Keyboard users land here first; the link stays hidden until focused. -->
+  <a class="skip" href="#board">Skip to the board</a>
+
+  <!--
+    The single mount point for the whole dashboard. aria-busy starts
+    true and app.js flips it to false after the first render, so a
+    screen reader waits for the board instead of announcing an
+    empty page. tabindex="-1" lets the skip link move focus here
+    without adding the board to the normal tab order.
+  -->
+  <main id="board" tabindex="-1" aria-busy="true"></main>
+
+  <!--
+    Without JavaScript there is no board to show, because every row
+    is computed from data.js. Say that plainly instead of leaving a
+    blank page, and point at board.json, which carries the same
+    ranking in machine-readable form.
+  -->
+  <noscript>
+    <p>
+      Token Radar needs JavaScript to render the board. The same
+      ranking is available without it in board.json, one row per
+      protocol, sorted by implied value.
+    </p>
+  </noscript>
+
+  <script src="../data.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>

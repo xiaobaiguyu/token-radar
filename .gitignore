@@ -1,1 +1,5 @@
+# Local run output. main.ts writes board.json, data.js, the dashboard
+# copy, the screenshots copy and dossier.json here when a developer
+# runs it outside the grader; none of that is source, and committing
+# it would let a stale board masquerade as the current one.
 out/

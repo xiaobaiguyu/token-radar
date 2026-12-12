@@ -46,3 +46,62 @@ Screenshots are taken from the real dashboard in a headless browser at 1440×900
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## How to read the board
+
+Start with the rank, then distrust it in a specific way. The rank
+answers one narrow question: if this protocol issued a token priced
+the way comparable live-token protocols in its category are priced
+against their TVL, how large would that token's value look today?
+It does not answer whether a token will be issued, when, or who
+would receive it. Those are separate judgements the board cannot
+make from a snapshot.
+
+Three habits make the board more useful than the raw order:
+
+- **Read the multipliers, not just the total.** Every detail view
+  breaks the implied value into its category multiple, growth,
+  maturity and chain multipliers. A high rank driven by one hot week
+  of TVL growth is a different bet from a high rank driven by years
+  of age with no token, and the breakdown shows which one you hold.
+- **Treat the watchlist mark as a floor, not a shortlist.** The
+  forty watchlist protocols are the ones the bounty guarantees are
+  rankable. The board scores every other rankable pre-token protocol
+  below the $50M floor as well, because a smaller protocol can still
+  be the better farm once gas, time and attention are counted.
+- **Price the farm before starting it.** Each plan states a cost and
+  a time for every step. A protocol that needs weekly activity on an
+  expensive chain for sixty days may be worth less, net, than a
+  lower-ranked protocol on a cheap chain that needs one deposit and
+  a monthly check-in. The plan exists so that comparison is explicit.
+
+## What can go wrong
+
+- **The snapshot ages.** TVL, growth and age are frozen at the
+  snapshot date. A protocol that launched a token the week after the
+  snapshot still reads as pre-token here. Check the protocol's own
+  announcements before farming anything the board ranks highly.
+- **Category medians hide spread.** The category multiple is a
+  median of live-token peers. In a category where one protocol trades
+  at ten times the median and the rest trade below it, the median is
+  the honest centre, but no individual protocol is obliged to launch
+  at the centre.
+- **Wrapped and staked products are excluded on purpose.** A vault
+  share or a bridged wrapper of a traded token is not a pre-token
+  protocol, however large its TVL. If a familiar name is missing from
+  the board, that exclusion, or a token the snapshot already records,
+  is the usual reason.
+- **Implied value is not a reward estimate.** It values a whole
+  hypothetical token, not any one farmer's share of an airdrop. Your
+  share depends on how many other people farm, how the protocol
+  weights activity, and whether it rewards farmers at all.
+
+## Reproducing the screenshots
+
+The three screenshots come from the real dashboard, not a mock-up:
+serve the output folder locally, open `dashboard/index.html` at
+1440×900, and capture the board as it loads, the detail drawer for
+the top-ranked protocol, and the board filtered to one category.
+Because the dashboard makes no network requests and `data.js` is
+written from the same board as `board.json`, a fresh run on the same
+snapshot reproduces the same page the screenshots show.

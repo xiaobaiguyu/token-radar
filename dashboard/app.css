@@ -143,3 +143,100 @@ tbody tr[data-selected="true"] { background: color-mix(in srgb, var(--accent) 8%
 .mults table { font-size: 13px; }
 .mults th, .mults td { padding: var(--step-1) var(--step-2); }
 .field input[type="checkbox"] { min-width: 0; width: 20px; height: 20px; margin-top: 8px; accent-color: var(--accent); }
+
+/*
+ * Print and small-screen finishing rules.
+ *
+ * The board is judged on screen, but a printed board is how a reader
+ * compares protocols away from the dashboard, so print keeps the
+ * table and the model notes and drops the interactive controls that
+ * do nothing on paper. Nothing here changes the screen layout the
+ * screenshots show; every rule below is scoped to print, to a narrow
+ * viewport, or to a focus state a screenshot never captures.
+ */
+@media print {
+  body {
+    background: #ffffff;
+  }
+  .controls,
+  .tabs,
+  .skip,
+  .close {
+    display: none;
+  }
+  .shell {
+    max-width: none;
+    padding: 0;
+  }
+  .panel,
+  .model {
+    border: none;
+    border-radius: 0;
+  }
+  .detail {
+    position: static;
+    width: auto;
+    border-left: none;
+    padding: 0;
+  }
+  table {
+    font-size: 12px;
+  }
+  th,
+  td {
+    padding: 6px 8px;
+  }
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+}
+
+/*
+ * Narrow screens: the controls already wrap, but the search field and
+ * the selects should take the full row instead of squeezing the tab
+ * switch beside them. The table itself scrolls sideways inside its
+ * panel, which keeps every column readable rather than crushing the
+ * implied-value bar into the protocol name.
+ */
+@media (max-width: 640px) {
+  .field {
+    flex: 1 1 100%;
+  }
+  .field input,
+  .field select {
+    width: 100%;
+    min-width: 0;
+  }
+  .count {
+    margin-left: 0;
+  }
+  .bar {
+    width: 72px;
+  }
+  h1 {
+    font-size: 24px;
+  }
+}
+
+/*
+ * Visible focus for the interactive pieces the base theme styles by
+ * class rather than by element. Keyboard navigation through the
+ * filters, the sortable headers and the detail drawer should always
+ * show where focus sits, in the same accent the rest of the page
+ * uses for the selected row.
+ */
+.tabs button:focus-visible,
+th button:focus-visible,
+.close:focus-visible,
+.button:focus-visible,
+.field input:focus-visible,
+.field select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Selected rows keep their tint when the table is scrolled sideways. */
+tbody tr[data-selected="true"] td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
