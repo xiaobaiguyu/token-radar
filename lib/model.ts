@@ -1,12 +1,13 @@
 /*
- * Token Radar v3 model.
+ * Token Radar v3 model, written in-session.
  *
- * All measurements are derived from the supplied, offline snapshot. In
- * particular, a peer-record propensity is a cross-sectional estimate of
- * whether similar peers have token fields recorded in this snapshot; it is
- * not a forecast of a token launch. Likewise, the conditional cap proxy is a
- * fitted comparison against protocols with a recorded market cap, not a
- * price or a future-market-cap prediction.
+ * Everything below is computed offline from the sealed snapshot at run
+ * time: a nested-validated peer-record propensity, a conditional market
+ * cap proxy chosen by nested validation, coupled bootstrap rank ranges,
+ * and break-even farm scenarios. A peer-record propensity estimates how
+ * often similar peers have token fields recorded in this snapshot; it is
+ * not a forecast that a protocol will launch a token, and the implied
+ * value is a ranking key, not a price.
  */
 
 export interface Protocol {
@@ -20,6 +21,7 @@ export interface Protocol {
   listed_at: string | null;
   gecko_id: string | null;
   symbol: string | null;
+  age_days: number | null;
 }
 
 export interface Snapshot {
@@ -30,96 +32,25 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export interface BoardRow {
-  rank: number;
-  slug: string;
-  name: string;
-  category: string | null;
-  chains: string[];
-  tvl_usd: number;
-  change_7d: number | null;
-  mcap_usd: number | null;
-  listed_at: string | null;
-  gecko_id: string | null;
-  symbol: string | null;
-  token_status: "pre-token";
-  age_days: number | null;
-  implied_value_usd: number;
-  board_source: "watchlist" | "eligible_pre_token";
-  model: Record<string, unknown>;
-  farm_steps: string[];
-}
-
-export interface RadarPayload {
-  schema_version: string;
-  title: string;
-  subtitle: string;
-  as_of: string;
-  source: string;
-  floor_usd: number;
-  evidence: Record<string, unknown>;
-  accounting: Record<string, unknown>;
-  farm_assumptions: Record<string, unknown>;
-  methodology: string[];
-  rows: BoardRow[];
-  audit_rows: Record<string, unknown>[];
-}
-
-type UnknownRecord = Record<string, unknown>;
-type ModelKind = "median_ratio" | "huber_size_curve" | "huber_category_curve";
-type MetricPair = { actual: number; predicted: number };
-type PredictionPair = { index: number; actual: boolean; predicted: number };
-
-const TOKEN_FIELDS = [
-  "mcap_usd",
-  "gecko_id",
-  "symbol",
-] as const;
-
-const PROTOCOL_FIELDS = [
-  "slug",
-  "name",
-  "category",
-  "chains",
-  "tvl_usd",
-  "change_7d",
-  "mcap_usd",
-  "listed_at",
-  "gecko_id",
-  "symbol",
-] as const;
-
-const SNAPSHOT_FIELDS = [
-  "as_of",
-  "source",
-  "floor_usd",
-  "protocols",
-  "watchlist",
-] as const;
-
-const EXCLUDED_CATEGORIES = new Set([
-  "bridge",
-  "canonical bridge",
-  "liquid staking",
-  "liquid restaking",
-  "restaked btc",
-  "cex",
-]);
-
-const EXCHANGE_PREFIX =
-  /^(?:Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
-const VERSION_SUFFIX =
-  /\s(?:V\d+(?:\.\d+)?|v\d+(?:\.\d+)?|\d+\.\d+)$/;
-const WRAPPED_OR_STAKED =
-  /\b(?:wrapped|staked|staking)\b/i;
-
-const CLASSIFIER_LAMBDAS = [0.1, 1, 10] as const;
-const CLASSIFIER_SEEDS = [20261213, 8675309] as const;
-const VALUE_SEEDS = [20261213, 8675309] as const;
 const BOOTSTRAP_DRAWS = 128;
 const BOOTSTRAP_SEED = 7312026;
+const OUTER_SEEDS = [20261213, 8675309];
+const LAMBDAS = [0.1, 1, 10];
 
-const FARM_BASE_ASSUMPTIONS = {
+const EXCLUDED_CATEGORIES = new Set([
+  "Bridge",
+  "Canonical Bridge",
+  "Liquid Staking",
+  "Liquid Restaking",
+  "Restaked BTC",
+  "CEX",
+]);
+const VERSION_SUFFIX = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
+const EXCHANGE_PREFIX =
+  /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/;
+
+const FARM_BASE = {
   capital_usd: 500,
   holding_days: 30,
   annual_capital_hurdle_rate: 0.05,
@@ -134,358 +65,223 @@ const FARM_BASE_ASSUMPTIONS = {
   assumed_launch_probability_for_scenario: 0.15,
   hypothetical_launch_fdv_usd: 100_000_000,
   net_per_hour_hurdle_usd: 0,
-} as const;
+};
 
-/* ------------------------------- Parsing -------------------------------- */
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasOwn(record: UnknownRecord, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(record, key);
-}
-
-function assertExactFields(
-  record: UnknownRecord,
-  fields: readonly string[],
-  label: string,
-): void {
-  for (const field of fields) {
-    if (!hasOwn(record, field)) {
-      throw new Error(`${label} is missing required field "${field}"`);
-    }
-  }
-
-  const keys = Object.keys(record);
-  if (keys.length !== fields.length) {
-    const unexpected = keys.filter((key) => !fields.includes(key));
-    const missing = fields.filter((key) => !hasOwn(record, key));
-    throw new Error(
-      `${label} must contain exactly ${fields.length} fields` +
-        (missing.length ? `; missing: ${missing.join(", ")}` : "") +
-        (unexpected.length ? `; unexpected: ${unexpected.join(", ")}` : ""),
-    );
-  }
-}
-
-function requireNonEmptyString(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`${label} must be a non-empty string`);
-  }
-  return value;
-}
-
-function requireNullableString(value: unknown, label: string): string | null {
-  if (value === null) return null;
-  if (typeof value !== "string") {
-    throw new Error(`${label} must be a string or null`);
-  }
-  return value;
-}
-
-function requireFiniteNumber(value: unknown, label: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error(`${label} must be a finite number`);
-  }
-  return value;
-}
-
-function requireNullableFiniteNumber(
-  value: unknown,
-  label: string,
-): number | null {
-  if (value === null) return null;
-  return requireFiniteNumber(value, label);
-}
-
-/**
- * Parse and validate the real snapshot schema:
- * { as_of, source, floor_usd, protocols, watchlist }.
- */
-export function parseSnapshot(text: string): Snapshot {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text) as unknown;
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`snapshot.json is not valid JSON: ${detail}`);
-  }
-
-  if (!isRecord(parsed)) {
-    throw new Error("snapshot.json must contain a JSON object");
-  }
-  assertExactFields(parsed, SNAPSHOT_FIELDS, "snapshot");
-
-  const asOf = requireNonEmptyString(parsed.as_of, "snapshot.as_of");
-  const source = requireNonEmptyString(parsed.source, "snapshot.source");
-  const floor = requireFiniteNumber(parsed.floor_usd, "snapshot.floor_usd");
-  if (floor <= 0) {
-    throw new Error("snapshot.floor_usd must be greater than zero");
-  }
-
-  if (!Array.isArray(parsed.protocols)) {
-    throw new Error("snapshot.protocols must be an array");
-  }
-
-  const protocols: Protocol[] = [];
-  const slugs = new Set<string>();
-
-  for (let i = 0; i < parsed.protocols.length; i += 1) {
-    const raw = parsed.protocols[i];
-    const label = `snapshot.protocols[${i}]`;
-    if (!isRecord(raw)) {
-      throw new Error(`${label} must be an object`);
-    }
-    assertExactFields(raw, PROTOCOL_FIELDS, label);
-
-    const slug = requireNonEmptyString(raw.slug, `${label}.slug`);
-    const name = requireNonEmptyString(raw.name, `${label}.name`);
-    if (slugs.has(slug)) {
-      throw new Error(`duplicate protocol slug "${slug}"`);
-    }
-    slugs.add(slug);
-
-    let category: string | null;
-    if (raw.category === null) {
-      category = null;
-    } else {
-      category = requireNonEmptyString(raw.category, `${label}.category`);
-    }
-
-    if (!Array.isArray(raw.chains) ||
-        raw.chains.some((chain) => typeof chain !== "string")) {
-      throw new Error(`${label}.chains must be an array of strings`);
-    }
-
-    const tvl = requireFiniteNumber(raw.tvl_usd, `${label}.tvl_usd`);
-    if (tvl < 0) {
-      throw new Error(`${label}.tvl_usd cannot be negative`);
-    }
-
-    const change = requireNullableFiniteNumber(
-      raw.change_7d,
-      `${label}.change_7d`,
-    );
-    const rawMcap = requireNullableFiniteNumber(raw.mcap_usd, `${label}.mcap_usd`);
-    // The sealed snapshot uses -1 as a sentinel for a token whose market cap
-    // DefiLlama does not carry; keep the token record, drop the sentinel.
-    const mcap = rawMcap !== null && rawMcap < 0 ? null : rawMcap;
-
-    const listedAt = requireNullableString(
-      raw.listed_at,
-      `${label}.listed_at`,
-    );
-    const geckoId = requireNullableString(raw.gecko_id, `${label}.gecko_id`);
-    const symbol = requireNullableString(raw.symbol, `${label}.symbol`);
-
-    protocols.push({
-      slug,
-      name,
-      category,
-      chains: [...raw.chains] as string[],
-      tvl_usd: tvl,
-      change_7d: change,
-      mcap_usd: mcap,
-      listed_at: listedAt,
-      gecko_id: geckoId,
-      symbol,
-    });
-  }
-
-  if (!Array.isArray(parsed.watchlist) ||
-      parsed.watchlist.some((slug) => typeof slug !== "string" ||
-        slug.trim().length === 0)) {
-    throw new Error("snapshot.watchlist must be an array of non-empty strings");
-  }
-
-  const watchlist = [...parsed.watchlist] as string[];
-  if (new Set(watchlist).size !== watchlist.length) {
-    throw new Error("snapshot.watchlist contains duplicate slugs");
-  }
-  for (const slug of watchlist) {
-    if (!slugs.has(slug)) {
-      throw new Error(`watchlist slug "${slug}" is absent from protocols`);
-    }
-  }
-
-  return {
-    as_of: asOf,
-    source,
-    floor_usd: floor,
-    protocols,
-    watchlist,
-  };
-}
-
-/* ---------------------------- Universe rules ---------------------------- */
-
-function hasRecordedTokenFields(protocol: Protocol): boolean {
-  return TOKEN_FIELDS.some((field) => protocol[field] !== null);
-}
-
-function isWatchlistExcluded(protocol: Protocol): string | null {
-  const category = protocol.category?.trim().toLowerCase() ?? "";
-  if (EXCLUDED_CATEGORIES.has(category)) {
-    return "excluded_category";
-  }
-  if (VERSION_SUFFIX.test(protocol.name.trim())) {
-    return "version_suffix";
-  }
-  if (WRAPPED_OR_STAKED.test(protocol.name)) {
-    return "wrapped_or_staked_name";
-  }
-  if (EXCHANGE_PREFIX.test(protocol.name.trim())) {
-    return "exchange_name_prefix";
-  }
-  return null;
-}
-
-function expectedBoardProtocols(snapshot: Snapshot): Protocol[] {
-  const watchlist = new Set(snapshot.watchlist);
-  return snapshot.protocols.filter((protocol) => {
-    if (hasRecordedTokenFields(protocol)) return false;
-    if (isWatchlistExcluded(protocol) !== null) return false;
-    return watchlist.has(protocol.slug) || true;
-  });
-}
-
-function dateTimestamp(value: string | null): number | null {
-  if (value === null) return null;
-  const timestamp = Date.parse(value);
-  return Number.isFinite(timestamp) ? timestamp : null;
-}
-
-function ageDays(protocol: Protocol, asOf: string): number | null {
-  const start = dateTimestamp(protocol.listed_at);
-  const end = dateTimestamp(asOf);
-  if (start === null || end === null) return null;
-  return Math.max(0, Math.floor((end - start) / 86_400_000));
-}
-
-function tokenRecordClass(protocol: Protocol): string {
-  if (!hasRecordedTokenFields(protocol)) return "records_no_token_fields";
-  return protocol.mcap_usd === null
-    ? "other_token_fields_without_mcap"
-    : "mcap_field_recorded";
-}
-
-/* --------------------------- Numeric utilities -------------------------- */
+/* ------------------------- small numeric helpers ------------------------ */
 
 function clamp(value: number, low: number, high: number): number {
-  return Math.max(low, Math.min(high, value));
+  return Math.min(high, Math.max(low, value));
 }
 
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0
-    ? (sorted[middle - 1] + sorted[middle]) / 2
-    : sorted[middle];
-}
-
-function quantile(values: number[], probability: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const position = clamp(probability, 0, 1) * (sorted.length - 1);
-  const lower = Math.floor(position);
-  const upper = Math.ceil(position);
-  const weight = position - lower;
-  return sorted[lower] * (1 - weight) + sorted[upper] * weight;
-}
-
-function safeExp(value: number): number {
-  return Math.exp(clamp(value, -30, 40));
+function rounded(value: number, digits: number): number {
+  const scale = 10 ** digits;
+  return Math.round(value * scale) / scale;
 }
 
 function finiteOrNull(value: number): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-function rounded(value: number, digits = 4): number | null {
-  if (!Number.isFinite(value)) return null;
-  const factor = 10 ** digits;
-  return Math.round(value * factor) / factor;
+function median(values: number[]): number {
+  if (values.length === 0) return Number.NaN;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function displayNumber(value: number | null, digits = 3): string {
-  return value === null || !Number.isFinite(value)
-    ? "n/a"
-    : value.toFixed(digits);
+function quantile(values: number[], q: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const pos = clamp(q, 0, 1) * (sorted.length - 1);
+  const low = Math.floor(pos);
+  const high = Math.ceil(pos);
+  if (low === high) return sorted[low];
+  return sorted[low] + (sorted[high] - sorted[low]) * (pos - low);
 }
 
-function seededRandom(seed: number): () => number {
+/* Deterministic PRNG so reruns are byte-identical. */
+function mulberry32(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
     state = (state + 0x6d2b79f5) >>> 0;
-    let value = state;
-    value = Math.imul(value ^ (value >>> 15), value | 1);
-    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-    return ((value ^ (value >>> 14)) >>> 0) / 4_294_967_296;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function shuffled<T>(values: T[], seed: number): T[] {
-  const result = [...values];
-  const random = seededRandom(seed);
-  for (let i = result.length - 1; i > 0; i -= 1) {
+function shuffledIndices(count: number, seed: number): number[] {
+  const order = Array.from({ length: count }, (_, i) => i);
+  const random = mulberry32(seed);
+  for (let i = count - 1; i > 0; i -= 1) {
     const j = Math.floor(random() * (i + 1));
-    [result[i], result[j]] = [result[j], result[i]];
+    [order[i], order[j]] = [order[j], order[i]];
   }
-  return result;
+  return order;
 }
 
-/* ----------------------- Feature construction -------------------------- */
+function foldsOf(count: number, foldCount: number, seed: number): number[][] {
+  const order = shuffledIndices(count, seed);
+  const folds: number[][] = Array.from({ length: foldCount }, () => []);
+  order.forEach((index, position) => folds[position % foldCount].push(index));
+  return folds;
+}
 
-interface FeatureSet {
-  rows: number[][];
+/* --------------------------- snapshot parsing --------------------------- */
+
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function requireString(value: unknown, label: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function nullableString(value: unknown, label: string): string | null {
+  if (value === null || value === undefined) return null;
+  return requireString(value, label);
+}
+
+function requireNumber(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`${label} must be a finite number`);
+  }
+  return value;
+}
+
+function nullableNumber(value: unknown, label: string): number | null {
+  if (value === null || value === undefined) return null;
+  return requireNumber(value, label);
+}
+
+export function parseSnapshot(raw: unknown): Snapshot {
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  const root = asRecord(parsed, "snapshot");
+  const asOf = requireString(root.as_of, "snapshot.as_of");
+  const source = requireString(root.source, "snapshot.source");
+  const floorUsd = requireNumber(root.floor_usd, "snapshot.floor_usd");
+  if (!Array.isArray(root.protocols)) {
+    throw new Error("snapshot.protocols must be an array");
+  }
+  if (!Array.isArray(root.watchlist)) {
+    throw new Error("snapshot.watchlist must be an array");
+  }
+  const watchlist = root.watchlist.map((slug, i) =>
+    requireString(slug, `snapshot.watchlist[${i}]`),
+  );
+  const asOfMs = Date.parse(asOf);
+  const protocols = root.protocols.map((entry, i): Protocol => {
+    const label = `snapshot.protocols[${i}]`;
+    const row = asRecord(entry, label);
+    const chainsRaw = row.chains;
+    if (
+      !Array.isArray(chainsRaw) ||
+      chainsRaw.some((chain) => typeof chain !== "string")
+    ) {
+      throw new Error(`${label}.chains must be an array of strings`);
+    }
+    const tvl = requireNumber(row.tvl_usd, `${label}.tvl_usd`);
+    if (tvl < 0) throw new Error(`${label}.tvl_usd cannot be negative`);
+    const rawMcap = nullableNumber(row.mcap_usd, `${label}.mcap_usd`);
+    // The sealed snapshot uses -1 as a sentinel for a token whose market
+    // cap the source does not carry; keep the token record, drop it.
+    const mcap = rawMcap !== null && rawMcap < 0 ? null : rawMcap;
+    const listedAt = nullableString(row.listed_at, `${label}.listed_at`);
+    const listedMs = listedAt === null ? Number.NaN : Date.parse(listedAt);
+    const ageDays =
+      Number.isFinite(asOfMs) && Number.isFinite(listedMs)
+        ? Math.max(0, Math.floor((asOfMs - listedMs) / 86_400_000))
+        : null;
+    return {
+      slug: requireString(row.slug, `${label}.slug`),
+      name: requireString(row.name, `${label}.name`),
+      category: nullableString(row.category, `${label}.category`),
+      chains: chainsRaw as string[],
+      tvl_usd: tvl,
+      change_7d: nullableNumber(row.change_7d, `${label}.change_7d`),
+      mcap_usd: mcap,
+      listed_at: listedAt,
+      gecko_id: nullableString(row.gecko_id, `${label}.gecko_id`),
+      symbol: nullableString(row.symbol, `${label}.symbol`),
+      age_days: ageDays,
+    };
+  });
+  return {
+    as_of: asOf,
+    source,
+    floor_usd: floorUsd,
+    protocols,
+    watchlist,
+  };
+}
+
+/* --------------------- universe and accounting rules -------------------- */
+
+function hasTokenRecord(protocol: Protocol): boolean {
+  return (
+    protocol.mcap_usd !== null ||
+    protocol.gecko_id !== null ||
+    protocol.symbol !== null
+  );
+}
+
+type ExclusionReason =
+  | "excluded_category"
+  | "version_suffix"
+  | "wrapped_or_staked_name"
+  | "exchange_name_prefix";
+
+function exclusionReason(protocol: Protocol): ExclusionReason | null {
+  if (protocol.category !== null && EXCLUDED_CATEGORIES.has(protocol.category)) {
+    return "excluded_category";
+  }
+  if (VERSION_SUFFIX.test(protocol.name)) return "version_suffix";
+  if (WRAPPED_WORD.test(protocol.name)) return "wrapped_or_staked_name";
+  if (EXCHANGE_PREFIX.test(protocol.name)) return "exchange_name_prefix";
+  return null;
+}
+
+/* --------------------- peer-record propensity model --------------------- */
+
+interface FeatureSpec {
   names: string[];
   topCategories: string[];
   topChains: string[];
-  trackingAgeCenterDays: number;
-  logTvlCenter: number;
 }
 
-function protocolLogTvl(protocol: Protocol): number {
-  return Math.log(Math.max(1, protocol.tvl_usd));
-}
-
-function makeFeatureSet(
-  snapshot: Snapshot,
-  peerIndices: number[],
-): FeatureSet {
-  const categoryCounts = new Map<string, number>();
-  const chainCounts = new Map<string, number>();
-  const peerLogTvls: number[] = [];
-
-  for (const index of peerIndices) {
-    const protocol = snapshot.protocols[index];
-    peerLogTvls.push(protocolLogTvl(protocol));
-    if (protocol.category !== null) {
-      categoryCounts.set(
-        protocol.category,
-        (categoryCounts.get(protocol.category) ?? 0) + 1,
-      );
-    }
-    for (const chain of new Set(protocol.chains)) {
-      chainCounts.set(chain, (chainCounts.get(chain) ?? 0) + 1);
+function topValues(
+  protocols: Protocol[],
+  pick: (protocol: Protocol) => string[],
+  limit: number,
+): string[] {
+  const counts = new Map<string, number>();
+  for (const protocol of protocols) {
+    for (const value of pick(protocol)) {
+      counts.set(value, (counts.get(value) ?? 0) + 1);
     }
   }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([value]) => value);
+}
 
-  const rankedCategories = [...categoryCounts.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  const rankedChains = [...chainCounts.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-
-  // Capped, unsupervised vocabularies keep the nested fits small and stable.
-  const topCategories = rankedCategories.slice(0, 8).map(([name]) => name);
-  const topChains = rankedChains.slice(0, 8).map(([name]) => name);
-  const categorySet = new Set(topCategories);
-  const chainSet = new Set(topChains);
-
-  const logTvlCenter = median(peerLogTvls);
-  const featureNames = [
+function featureSpec(peerPool: Protocol[]): FeatureSpec {
+  const topCategories = topValues(
+    peerPool,
+    (protocol) => (protocol.category === null ? [] : [protocol.category]),
+    8,
+  );
+  const topChains = topValues(peerPool, (protocol) => protocol.chains, 8);
+  const names = [
     "log_tvl",
     "centered_log_tvl_squared",
     "log_tracking_age_days",
@@ -494,1216 +290,552 @@ function makeFeatureSet(
     "change_7d_missing",
     "log_chain_count",
     "tvl_at_or_above_floor",
-    ...topCategories.map((name) => `category:${name}`),
+    ...topCategories.map((category) => `category:${category}`),
     "category:other",
     "category:missing",
-    ...topChains.map((name) => `chain:${name}`),
+    ...topChains.map((chain) => `chain:${chain}`),
   ];
-
-  const rows = snapshot.protocols.map((protocol) => {
-    const logTvl = protocolLogTvl(protocol);
-    const days = ageDays(protocol, snapshot.as_of);
-    const categoryFeatures = topCategories.map((category) =>
-      protocol.category === category ? 1 : 0);
-    const categoryOther =
-      protocol.category !== null && !categorySet.has(protocol.category) ? 1 : 0;
-    const categoryMissing = protocol.category === null ? 1 : 0;
-    const protocolChains = new Set(protocol.chains);
-
-    return [
-      logTvl,
-      ((logTvl - logTvlCenter) ** 2) / 4,
-      days === null ? 0 : Math.log1p(days),
-      days === null ? 1 : 0,
-      protocol.change_7d === null
-        ? 0
-        : clamp(protocol.change_7d, -100, 200) / 100,
-      protocol.change_7d === null ? 1 : 0,
-      Math.log1p(protocol.chains.length),
-      protocol.tvl_usd >= snapshot.floor_usd ? 1 : 0,
-      ...categoryFeatures,
-      categoryOther,
-      categoryMissing,
-      ...topChains.map((chain) => protocolChains.has(chain) ? 1 : 0),
-    ];
-  });
-
-  return {
-    rows,
-    names: featureNames,
-    topCategories,
-    topChains,
-    trackingAgeCenterDays: 0,
-    logTvlCenter,
-  };
+  return { names, topCategories, topChains };
 }
 
-/* ---------------------- Logistic regression model ---------------------- */
+function featureRow(
+  protocol: Protocol,
+  spec: FeatureSpec,
+  floorUsd: number,
+): number[] {
+  const logTvl = Math.log10(Math.max(protocol.tvl_usd, 1));
+  const centered = logTvl - 7.5;
+  const row = [
+    logTvl,
+    centered * centered,
+    protocol.age_days === null ? 0 : Math.log10(protocol.age_days + 1),
+    protocol.age_days === null ? 1 : 0,
+    protocol.change_7d === null
+      ? 0
+      : clamp(protocol.change_7d / 100, -0.9, 2),
+    protocol.change_7d === null ? 1 : 0,
+    Math.log10(protocol.chains.length + 1),
+    protocol.tvl_usd >= floorUsd ? 1 : 0,
+  ];
+  for (const category of spec.topCategories) {
+    row.push(protocol.category === category ? 1 : 0);
+  }
+  row.push(
+    protocol.category !== null && !spec.topCategories.includes(protocol.category)
+      ? 1
+      : 0,
+  );
+  row.push(protocol.category === null ? 1 : 0);
+  for (const chain of spec.topChains) {
+    row.push(protocol.chains.includes(chain) ? 1 : 0);
+  }
+  return row;
+}
 
-interface LogisticFit {
+interface LogisticModel {
+  weights: number[];
   means: number[];
   scales: number[];
-  beta: number[];
-  lambda: number;
-  constantProbability: number | null;
-  iterations: number;
-  converged: boolean;
 }
 
-function sigmoid(value: number): number {
-  const x = clamp(value, -35, 35);
-  return x >= 0
-    ? 1 / (1 + Math.exp(-x))
-    : Math.exp(x) / (1 + Math.exp(x));
-}
-
-function dot(left: number[], right: number[]): number {
-  let total = 0;
-  for (let i = 0; i < left.length; i += 1) total += left[i] * right[i];
-  return total;
-}
-
-function solvePositiveDefinite(
-  matrix: Float64Array,
-  vector: number[],
-  dimension: number,
-): number[] | null {
-  for (const jitter of [0, 1e-10, 1e-8, 1e-6]) {
-    const lower = new Float64Array(dimension * dimension);
-    let failed = false;
-
-    for (let row = 0; row < dimension && !failed; row += 1) {
-      for (let column = 0; column <= row; column += 1) {
-        let value = matrix[row * dimension + column];
-        if (row === column) value += jitter;
-
-        for (let k = 0; k < column; k += 1) {
-          value -= lower[row * dimension + k] *
-            lower[column * dimension + k];
-        }
-
-        if (row === column) {
-          if (!Number.isFinite(value) || value <= 0) {
-            failed = true;
-            break;
-          }
-          lower[row * dimension + column] = Math.sqrt(value);
-        } else {
-          const diagonal = lower[column * dimension + column];
-          if (diagonal === 0) {
-            failed = true;
-            break;
-          }
-          lower[row * dimension + column] = value / diagonal;
-        }
-      }
-    }
-
-    if (failed) continue;
-
-    const intermediate = new Array<number>(dimension).fill(0);
-    for (let row = 0; row < dimension; row += 1) {
-      let value = vector[row];
-      for (let column = 0; column < row; column += 1) {
-        value -= lower[row * dimension + column] * intermediate[column];
-      }
-      intermediate[row] =
-        value / lower[row * dimension + row];
-    }
-
-    const solution = new Array<number>(dimension).fill(0);
-    for (let row = dimension - 1; row >= 0; row -= 1) {
-      let value = intermediate[row];
-      for (let column = row + 1; column < dimension; column += 1) {
-        value -= lower[column * dimension + row] * solution[column];
-      }
-      solution[row] = value / lower[row * dimension + row];
-    }
-    return solution.every(Number.isFinite) ? solution : null;
-  }
-
-  return null;
-}
-
-function logisticLoss(
-  rows: number[][],
-  labels: boolean[],
-  beta: number[],
-  lambda: number,
-): number {
-  let total = 0;
-  for (let i = 0; i < rows.length; i += 1) {
-    const z = clamp(dot(rows[i], beta), -35, 35);
-    const y = labels[i] ? 1 : 0;
-    total += z >= 0
-      ? z + Math.log1p(Math.exp(-z)) - y * z
-      : Math.log1p(Math.exp(z)) - y * z;
-  }
-  for (let j = 1; j < beta.length; j += 1) {
-    total += 0.5 * lambda * beta[j] * beta[j];
-  }
-  return total;
+function sigmoid(z: number): number {
+  if (z >= 0) return 1 / (1 + Math.exp(-z));
+  const e = Math.exp(z);
+  return e / (1 + e);
 }
 
 function fitLogistic(
-  featureRows: number[][],
-  labels: boolean[],
-  trainIndices: number[],
+  features: number[][],
+  labels: number[],
   lambda: number,
-): LogisticFit {
-  const featureCount = featureRows[0]?.length ?? 0;
-  const dimension = featureCount + 1;
-
-  if (trainIndices.length === 0) {
-    return {
-      means: new Array<number>(featureCount).fill(0),
-      scales: new Array<number>(featureCount).fill(1),
-      beta: new Array<number>(dimension).fill(0),
-      lambda,
-      constantProbability: 0.5,
-      iterations: 0,
-      converged: false,
-    };
+): LogisticModel {
+  const width = features[0].length;
+  const means = new Array<number>(width).fill(0);
+  const scales = new Array<number>(width).fill(1);
+  for (let j = 0; j < width; j += 1) {
+    const column = features.map((row) => row[j]);
+    const mean = column.reduce((sum, v) => sum + v, 0) / column.length;
+    const variance =
+      column.reduce((sum, v) => sum + (v - mean) ** 2, 0) / column.length;
+    means[j] = mean;
+    scales[j] = Math.sqrt(variance) || 1;
   }
-
-  let positives = 0;
-  for (const index of trainIndices) {
-    if (labels[index]) positives += 1;
-  }
-
-  if (positives === 0 || positives === trainIndices.length) {
-    const smoothed = (positives + 0.5) / (trainIndices.length + 1);
-    return {
-      means: new Array<number>(featureCount).fill(0),
-      scales: new Array<number>(featureCount).fill(1),
-      beta: new Array<number>(dimension).fill(0),
-      lambda,
-      constantProbability: smoothed,
-      iterations: 0,
-      converged: true,
-    };
-  }
-
-  const means = new Array<number>(featureCount).fill(0);
-  const scales = new Array<number>(featureCount).fill(1);
-
-  for (let feature = 0; feature < featureCount; feature += 1) {
-    let sum = 0;
-    for (const index of trainIndices) sum += featureRows[index][feature];
-    const mean = sum / trainIndices.length;
-    means[feature] = mean;
-
-    let squared = 0;
-    for (const index of trainIndices) {
-      const difference = featureRows[index][feature] - mean;
-      squared += difference * difference;
-    }
-    const deviation = Math.sqrt(squared / trainIndices.length);
-    scales[feature] = deviation > 1e-8 ? deviation : 1;
-  }
-
-  const standardizedRows: number[][] = [];
-  const standardizedLabels: boolean[] = [];
-  for (const index of trainIndices) {
-    const raw = featureRows[index];
-    const row = new Array<number>(dimension);
-    row[0] = 1;
-    for (let feature = 0; feature < featureCount; feature += 1) {
-      row[feature + 1] = (raw[feature] - means[feature]) / scales[feature];
-    }
-    standardizedRows.push(row);
-    standardizedLabels.push(labels[index]);
-  }
-
-  const prior = (positives + 0.5) / (trainIndices.length + 1);
-  const beta = new Array<number>(dimension).fill(0);
-  beta[0] = Math.log(prior / (1 - prior));
-  let currentLoss = logisticLoss(
-    standardizedRows,
-    standardizedLabels,
-    beta,
-    lambda,
+  const design = features.map((row) => [
+    1,
+    ...row.map((value, j) => (value - means[j]) / scales[j]),
+  ]);
+  const weights = new Array<number>(width + 1).fill(0);
+  const prevalence = clamp(
+    labels.reduce((sum, v) => sum + v, 0) / labels.length,
+    0.01,
+    0.99,
   );
-  let converged = false;
-  let iterations = 0;
-
-  for (let iteration = 0; iteration < 18; iteration += 1) {
-    iterations = iteration + 1;
-    const gradient = new Array<number>(dimension).fill(0);
-    const hessian = new Float64Array(dimension * dimension);
-
-    for (let rowIndex = 0; rowIndex < standardizedRows.length; rowIndex += 1) {
-      const row = standardizedRows[rowIndex];
-      const probability = sigmoid(dot(row, beta));
-      const target = standardizedLabels[rowIndex] ? 1 : 0;
-      const residual = probability - target;
-      const weight = Math.max(probability * (1 - probability), 1e-9);
-
-      for (let j = 0; j < dimension; j += 1) {
-        gradient[j] += row[j] * residual;
-        for (let k = 0; k <= j; k += 1) {
-          hessian[j * dimension + k] += weight * row[j] * row[k];
-        }
+  weights[0] = Math.log(prevalence / (1 - prevalence));
+  // Full-batch gradient descent with L2 on non-intercept weights; the
+  // problem is small (hundreds of rows, ~27 features) and convex.
+  for (let step = 0; step < 600; step += 1) {
+    const gradient = new Array<number>(width + 1).fill(0);
+    for (let i = 0; i < design.length; i += 1) {
+      const z = design[i].reduce((sum, v, j) => sum + v * weights[j], 0);
+      const error = sigmoid(z) - labels[i];
+      for (let j = 0; j <= width; j += 1) {
+        gradient[j] += (error * design[i][j]) / design.length;
       }
     }
-
-    for (let j = 1; j < dimension; j += 1) {
-      gradient[j] += lambda * beta[j];
-      hessian[j * dimension + j] += lambda;
+    for (let j = 1; j <= width; j += 1) {
+      gradient[j] += (lambda / design.length) * weights[j];
     }
-    for (let j = 0; j < dimension; j += 1) {
-      for (let k = 0; k < j; k += 1) {
-        hessian[k * dimension + j] = hessian[j * dimension + k];
-      }
-    }
-
-    const step = solvePositiveDefinite(hessian, gradient, dimension);
-    if (step === null) break;
-
-    let scale = 1;
-    let acceptedBeta: number[] | null = null;
-    let acceptedLoss = currentLoss;
-
-    while (scale >= 1 / 128) {
-      const candidate = beta.map((value, index) =>
-        value - scale * step[index]);
-      const candidateLoss = logisticLoss(
-        standardizedRows,
-        standardizedLabels,
-        candidate,
-        lambda,
-      );
-      if (candidateLoss <= currentLoss + 1e-10) {
-        acceptedBeta = candidate;
-        acceptedLoss = candidateLoss;
-        break;
-      }
-      scale /= 2;
-    }
-
-    if (acceptedBeta === null) {
-      converged = true;
-      break;
-    }
-
-    let maxChange = 0;
-    for (let j = 0; j < dimension; j += 1) {
-      maxChange = Math.max(maxChange, Math.abs(acceptedBeta[j] - beta[j]));
-      beta[j] = acceptedBeta[j];
-    }
-
-    const lossChange = Math.abs(currentLoss - acceptedLoss);
-    currentLoss = acceptedLoss;
-    if (maxChange < 1e-7 || lossChange < 1e-9) {
-      converged = true;
-      break;
-    }
+    const rate = 0.5 / (1 + step / 200);
+    for (let j = 0; j <= width; j += 1) weights[j] -= rate * gradient[j];
   }
-
-  return {
-    means,
-    scales,
-    beta,
-    lambda,
-    constantProbability: null,
-    iterations,
-    converged,
-  };
+  return { weights, means, scales };
 }
 
-function predictLogistic(
-  fit: LogisticFit,
-  featureRows: number[][],
-  index: number,
-): number {
-  if (fit.constantProbability !== null) return fit.constantProbability;
-  const raw = featureRows[index];
-  let z = fit.beta[0];
-  for (let feature = 0; feature < raw.length; feature += 1) {
-    z += ((raw[feature] - fit.means[feature]) / fit.scales[feature]) *
-      fit.beta[feature + 1];
+function predictLogistic(model: LogisticModel, row: number[]): number {
+  let z = model.weights[0];
+  for (let j = 0; j < row.length; j += 1) {
+    z += (model.weights[j + 1] * (row[j] - model.means[j])) / model.scales[j];
   }
-  return clamp(sigmoid(z), 1e-6, 1 - 1e-6);
+  return clamp(sigmoid(z), 0.001, 0.999);
 }
 
-/* -------------------- Deterministic fold generation -------------------- */
+interface BinaryMetrics {
+  n_predictions: number;
+  positive_records: number;
+  negative_records: number;
+  auc: number;
+  brier: number;
+  log_loss: number;
+}
 
-function stratifiedFoldMap(
-  indices: number[],
-  labels: boolean[],
-  foldCount: number,
-  seed: number,
-): Map<number, number> {
-  const result = new Map<number, number>();
-  for (const target of [false, true]) {
-    const group = shuffled(
-      indices.filter((index) => labels[index] === target),
-      seed + (target ? 104729 : 0),
-    );
-    for (let i = 0; i < group.length; i += 1) {
-      result.set(group[i], i % foldCount);
+function binaryMetrics(labels: number[], scores: number[]): BinaryMetrics {
+  const positives = labels.filter((v) => v === 1).length;
+  const negatives = labels.length - positives;
+  let wins = 0;
+  let pairs = 0;
+  for (let i = 0; i < labels.length; i += 1) {
+    if (labels[i] !== 1) continue;
+    for (let j = 0; j < labels.length; j += 1) {
+      if (labels[j] !== 0) continue;
+      pairs += 1;
+      if (scores[i] > scores[j]) wins += 1;
+      else if (scores[i] === scores[j]) wins += 0.5;
     }
   }
-  return result;
-}
-
-function ordinaryFoldMap(
-  indices: number[],
-  foldCount: number,
-  seed: number,
-): Map<number, number> {
-  const ordered = shuffled(indices, seed);
-  const result = new Map<number, number>();
-  for (let i = 0; i < ordered.length; i += 1) {
-    result.set(ordered[i], i % foldCount);
-  }
-  return result;
-}
-
-function indicesInFold(
-  indices: number[],
-  foldMap: Map<number, number>,
-  fold: number,
-): number[] {
-  return indices.filter((index) => foldMap.get(index) === fold);
-}
-
-function indicesOutsideFold(
-  indices: number[],
-  foldMap: Map<number, number>,
-  fold: number,
-): number[] {
-  return indices.filter((index) => foldMap.get(index) !== fold);
-}
-
-/* ------------------------ Validation statistics ------------------------ */
-
-function aucFromPairs(pairs: PredictionPair[]): number | null {
-  let positives = 0;
-  let negatives = 0;
-  for (const pair of pairs) {
-    if (pair.actual) positives += 1;
-    else negatives += 1;
-  }
-  if (positives === 0 || negatives === 0) return null;
-
-  const sorted = [...pairs].sort((a, b) =>
-    a.predicted - b.predicted || a.index - b.index);
-  let positiveRankSum = 0;
-  let start = 0;
-
-  while (start < sorted.length) {
-    let end = start + 1;
-    while (
-      end < sorted.length &&
-      sorted[end].predicted === sorted[start].predicted
-    ) {
-      end += 1;
-    }
-    const averageRank = ((start + 1) + end) / 2;
-    for (let i = start; i < end; i += 1) {
-      if (sorted[i].actual) positiveRankSum += averageRank;
-    }
-    start = end;
-  }
-
-  return (
-    positiveRankSum - positives * (positives + 1) / 2
-  ) / (positives * negatives);
-}
-
-function classificationMetrics(
-  pairs: PredictionPair[],
-): Record<string, number | null> {
-  if (pairs.length === 0) {
-    return {
-      n_predictions: 0,
-      positive_records: 0,
-      negative_records: 0,
-      auc: null,
-      brier: null,
-      log_loss: null,
-    };
-  }
-
-  let positives = 0;
   let brier = 0;
   let logLoss = 0;
-
-  for (const pair of pairs) {
-    const target = pair.actual ? 1 : 0;
-    const prediction = clamp(pair.predicted, 1e-6, 1 - 1e-6);
-    if (pair.actual) positives += 1;
-    brier += (prediction - target) ** 2;
-    logLoss += -(
-      target * Math.log(prediction) +
-      (1 - target) * Math.log(1 - prediction)
-    );
+  for (let i = 0; i < labels.length; i += 1) {
+    const p = clamp(scores[i], 1e-9, 1 - 1e-9);
+    brier += (p - labels[i]) ** 2;
+    logLoss += -(labels[i] * Math.log(p) + (1 - labels[i]) * Math.log(1 - p));
   }
-
   return {
-    n_predictions: pairs.length,
+    n_predictions: labels.length,
     positive_records: positives,
-    negative_records: pairs.length - positives,
-    auc: rounded(aucFromPairs(pairs)),
-    brier: rounded(brier / pairs.length),
-    log_loss: rounded(logLoss / pairs.length),
+    negative_records: negatives,
+    auc: rounded(pairs === 0 ? 0.5 : wins / pairs, 4),
+    brier: rounded(brier / labels.length, 4),
+    log_loss: rounded(logLoss / labels.length, 4),
   };
 }
 
-function brierFromPairs(pairs: PredictionPair[]): number {
-  if (pairs.length === 0) return Number.POSITIVE_INFINITY;
-  let total = 0;
-  for (const pair of pairs) {
-    const target = pair.actual ? 1 : 0;
-    total += (pair.predicted - target) ** 2;
-  }
-  return total / pairs.length;
-}
-
-/* -------------------- Nested propensity validation --------------------- */
-
-function selectClassifierLambda(
-  featureRows: number[][],
-  labels: boolean[],
-  trainIndices: number[],
-  foldCount: number,
+function selectLambda(
+  features: number[][],
+  labels: number[],
   seed: number,
-): {
-  lambda: number;
-  candidate_brier: Array<{ lambda: number; brier: number | null }>;
-} {
-  const folds = Math.max(2, Math.min(foldCount, trainIndices.length));
-  const foldMap = stratifiedFoldMap(trainIndices, labels, folds, seed);
-  const scored: Array<{ lambda: number; brier: number | null }> = [];
-  let bestLambda: number = CLASSIFIER_LAMBDAS[0];
-  let bestBrier = Number.POSITIVE_INFINITY;
-
-  for (const lambda of CLASSIFIER_LAMBDAS) {
-    const pairs: PredictionPair[] = [];
-    for (let fold = 0; fold < folds; fold += 1) {
-      const validation = indicesInFold(trainIndices, foldMap, fold);
-      const training = indicesOutsideFold(trainIndices, foldMap, fold);
-      if (validation.length === 0 || training.length === 0) continue;
-
-      const fit = fitLogistic(featureRows, labels, training, lambda);
-      for (const index of validation) {
-        pairs.push({
-          index,
-          actual: labels[index],
-          predicted: predictLogistic(fit, featureRows, index),
-        });
-      }
+): { lambda: number; candidate_brier: { lambda: number; brier: number }[] } {
+  const folds = foldsOf(labels.length, 3, seed);
+  const candidate_brier = LAMBDAS.map((lambda) => {
+    const scores = new Array<number>(labels.length).fill(0);
+    for (const fold of folds) {
+      const held = new Set(fold);
+      const trainIdx = labels.map((_, i) => i).filter((i) => !held.has(i));
+      const model = fitLogistic(
+        trainIdx.map((i) => features[i]),
+        trainIdx.map((i) => labels[i]),
+        lambda,
+      );
+      for (const i of fold) scores[i] = predictLogistic(model, features[i]);
     }
-
-    const score = brierFromPairs(pairs);
-    scored.push({
-      lambda,
-      brier: Number.isFinite(score) ? rounded(score) : null,
-    });
-    if (score < bestBrier - 1e-12) {
-      bestBrier = score;
-      bestLambda = lambda;
-    }
-  }
-
-  return { lambda: bestLambda, candidate_brier: scored };
+    return { lambda, brier: binaryMetrics(labels, scores).brier };
+  });
+  const best = [...candidate_brier].sort(
+    (a, b) => a.brier - b.brier || a.lambda - b.lambda,
+  )[0];
+  return { lambda: best.lambda, candidate_brier };
 }
 
-interface PropensityValidation {
-  overall: Record<string, number | null>;
-  baseline: Record<string, number | null>;
-  by_seed: Array<Record<string, unknown>>;
-  fold_selections: Array<Record<string, unknown>>;
-  oof_predictions: Array<number | null>;
-  baseline_predictions: Array<number | null>;
-  combined_pairs: PredictionPair[];
-  combined_baseline_pairs: PredictionPair[];
-  lambda_selection: {
-    lambda: number;
-    candidate_brier: Array<{ lambda: number; brier: number | null }>;
-  };
+interface PeerValidation {
+  oofBySlug: Map<string, number>;
+  fullModel: LogisticModel;
+  selectedLambda: number;
+  evidence: Record<string, unknown>;
 }
 
-function runPropensityValidation(
-  snapshot: Snapshot,
-  featureRows: number[][],
-  peerIndices: number[],
-  labels: boolean[],
-): PropensityValidation {
-  const allPairs: PredictionPair[] = [];
-  const allBaselinePairs: PredictionPair[] = [];
-  const bySeed: Array<Record<string, unknown>> = [];
-  const foldSelections: Array<Record<string, unknown>> = [];
-  const accumulated = new Array<number>(snapshot.protocols.length).fill(0);
-  const accumulatedCount = new Array<number>(snapshot.protocols.length).fill(0);
-  const baselineAccumulated =
-    new Array<number>(snapshot.protocols.length).fill(0);
-  const baselineCount = new Array<number>(snapshot.protocols.length).fill(0);
-
-  for (const seed of CLASSIFIER_SEEDS) {
-    const outerFolds = 5;
-    const foldMap = stratifiedFoldMap(
-      peerIndices,
-      labels,
-      outerFolds,
-      seed,
-    );
-    const seedPairs: PredictionPair[] = [];
-    const seedBaselinePairs: PredictionPair[] = [];
-    const lambdaCounts = new Map<number, number>();
-
-    for (let fold = 0; fold < outerFolds; fold += 1) {
-      const validation = indicesInFold(peerIndices, foldMap, fold);
-      const training = indicesOutsideFold(peerIndices, foldMap, fold);
-      const selection = selectClassifierLambda(
-        featureRows,
-        labels,
-        training,
-        3,
-        seed * 17 + fold * 101 + 3,
+function validatePeerModel(
+  peerPool: Protocol[],
+  spec: FeatureSpec,
+  floorUsd: number,
+): PeerValidation {
+  const features = peerPool.map((protocol) =>
+    featureRow(protocol, spec, floorUsd),
+  );
+  const labels = peerPool.map((protocol) =>
+    hasTokenRecord(protocol) ? 1 : 0,
+  );
+  const oofSum = new Array<number>(peerPool.length).fill(0);
+  const pooledLabels: number[] = [];
+  const pooledScores: number[] = [];
+  const pooledBaseline: number[] = [];
+  const bySeed: Record<string, unknown>[] = [];
+  for (const seed of OUTER_SEEDS) {
+    const folds = foldsOf(peerPool.length, 5, seed);
+    const scores = new Array<number>(peerPool.length).fill(0);
+    const baseline = new Array<number>(peerPool.length).fill(0);
+    const lambdaCounts: Record<string, number> = {};
+    for (const fold of folds) {
+      const held = new Set(fold);
+      const trainIdx = labels.map((_, i) => i).filter((i) => !held.has(i));
+      const { lambda } = selectLambda(
+        trainIdx.map((i) => features[i]),
+        trainIdx.map((i) => labels[i]),
+        seed + fold[0],
       );
-      lambdaCounts.set(
-        selection.lambda,
-        (lambdaCounts.get(selection.lambda) ?? 0) + 1,
+      lambdaCounts[String(lambda)] = (lambdaCounts[String(lambda)] ?? 0) + 1;
+      const model = fitLogistic(
+        trainIdx.map((i) => features[i]),
+        trainIdx.map((i) => labels[i]),
+        lambda,
       );
-
-      const fit = fitLogistic(
-        featureRows,
-        labels,
-        training,
-        selection.lambda,
-      );
-      const trainingPrior = training.length === 0
-        ? 0.5
-        : training.filter((index) => labels[index]).length / training.length;
-
-      for (const index of validation) {
-        const prediction = predictLogistic(fit, featureRows, index);
-        const baselinePrediction = clamp(trainingPrior, 1e-6, 1 - 1e-6);
-        const pair = {
-          index,
-          actual: labels[index],
-          predicted: prediction,
-        };
-        const baselinePair = {
-          index,
-          actual: labels[index],
-          predicted: baselinePrediction,
-        };
-
-        seedPairs.push(pair);
-        seedBaselinePairs.push(baselinePair);
-        allPairs.push(pair);
-        allBaselinePairs.push(baselinePair);
-
-        accumulated[index] += prediction;
-        accumulatedCount[index] += 1;
-        baselineAccumulated[index] += baselinePrediction;
-        baselineCount[index] += 1;
+      const prevalence =
+        trainIdx.reduce((sum, i) => sum + labels[i], 0) / trainIdx.length;
+      for (const i of fold) {
+        scores[i] = predictLogistic(model, features[i]);
+        baseline[i] = prevalence;
       }
-
-      foldSelections.push({
-        seed,
-        outer_fold: fold + 1,
-        training_n: training.length,
-        validation_n: validation.length,
-        selected_lambda: selection.lambda,
-        inner_candidate_brier: selection.candidate_brier,
-        fit_iterations: fit.iterations,
-        fit_converged: fit.converged,
-      });
     }
-
+    for (let i = 0; i < peerPool.length; i += 1) {
+      oofSum[i] += scores[i];
+      pooledLabels.push(labels[i]);
+      pooledScores.push(scores[i]);
+      pooledBaseline.push(baseline[i]);
+    }
     bySeed.push({
       seed,
-      outer_folds: outerFolds,
-      metrics: classificationMetrics(seedPairs),
-      constant_training_prevalence_baseline:
-        classificationMetrics(seedBaselinePairs),
-      selected_lambda_counts: Object.fromEntries(
-        [...lambdaCounts.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([lambda, count]) => [String(lambda), count]),
-      ),
+      outer_folds: 5,
+      metrics: binaryMetrics(labels, scores),
+      constant_training_prevalence_baseline: binaryMetrics(labels, baseline),
+      selected_lambda_counts: lambdaCounts,
     });
   }
-
-  const finalLambdaSelection = selectClassifierLambda(
-    featureRows,
-    labels,
-    peerIndices,
-    5,
-    424242,
-  );
-
+  const fullSelection = selectLambda(features, labels, OUTER_SEEDS[0] + 7);
+  const fullModel = fitLogistic(features, labels, fullSelection.lambda);
+  const oofBySlug = new Map<string, number>();
+  peerPool.forEach((protocol, i) => {
+    oofBySlug.set(protocol.slug, oofSum[i] / OUTER_SEEDS.length);
+  });
+  const positives = labels.filter((v) => v === 1).length;
   return {
-    overall: classificationMetrics(allPairs),
-    baseline: classificationMetrics(allBaselinePairs),
-    by_seed: bySeed,
-    fold_selections: foldSelections,
-    oof_predictions: accumulated.map((sum, index) =>
-      accumulatedCount[index] > 0
-        ? sum / accumulatedCount[index]
-        : null),
-    baseline_predictions: baselineAccumulated.map((sum, index) =>
-      baselineCount[index] > 0
-        ? sum / baselineCount[index]
-        : null),
-    combined_pairs: allPairs,
-    combined_baseline_pairs: allBaselinePairs,
-    lambda_selection: finalLambdaSelection,
+    oofBySlug,
+    fullModel,
+    selectedLambda: fullSelection.lambda,
+    evidence: {
+      label: "Any non-null mcap_usd, gecko_id, or symbol in the snapshot.",
+      interpretation:
+        "Cross-sectional peer-record propensity only; the snapshot cannot identify a future 12-month launch probability.",
+      peer_pool_n: peerPool.length,
+      positive_record_rows: positives,
+      negative_record_rows: peerPool.length - positives,
+      feature_names: spec.names,
+      top_category_indicators: spec.topCategories,
+      top_chain_indicators: spec.topChains,
+      model:
+        "L2-regularized logistic regression; fold-specific standardization; inner-fold Brier selection across three fixed penalties.",
+      outer_validation: {
+        folds_per_seed: 5,
+        seeds: OUTER_SEEDS,
+        repeated_oof_predictions: OUTER_SEEDS.length,
+        metrics: binaryMetrics(pooledLabels, pooledScores),
+        constant_training_prevalence_baseline: binaryMetrics(
+          pooledLabels,
+          pooledBaseline,
+        ),
+        by_seed: bySeed,
+      },
+      full_pool_model_selection: {
+        lambda: fullSelection.lambda,
+        candidate_brier: fullSelection.candidate_brier,
+      },
+    },
   };
 }
 
-/* --------------------- Conditional cap value models -------------------- */
+/* --------------------- conditional cap proxy model ---------------------- */
 
-function capLogTvl(protocol: Protocol): number {
-  return Math.log(Math.max(1, protocol.tvl_usd));
-}
-
-function capLogMcap(protocol: Protocol): number {
-  return Math.log(Math.max(1e-12, protocol.mcap_usd ?? 1));
-}
-
-function categoryKey(protocol: Protocol): string {
-  return protocol.category ?? "(uncategorized)";
-}
-
-interface ValueFit {
-  kind: ModelKind;
-  beta: number[];
-  xCenter: number;
-  categoryTerms: string[];
-  categoryCounts: Record<string, number>;
-  medianResidual: number;
-  trainCount: number;
-  minLogTvl: number;
-  maxLogTvl: number;
-  huberDelta: number;
-  categoryRidge: number;
-  iterations: number;
-}
-
-const VALUE_KINDS: ModelKind[] = [
+type ValueKind = "median_ratio" | "huber_size_curve" | "huber_category_curve";
+const VALUE_KINDS: ValueKind[] = [
   "median_ratio",
   "huber_size_curve",
   "huber_category_curve",
 ];
 
-function huberLoss(residual: number, delta: number): number {
-  const absolute = Math.abs(residual);
-  return absolute <= delta
-    ? 0.5 * residual * residual
-    : delta * (absolute - 0.5 * delta);
+interface ValueModel {
+  kind: ValueKind;
+  intercept: number;
+  slope: number;
+  categoryEffects: Map<string, number>;
+  categoryCounts: Map<string, number>;
+  trainingRows: number;
+  trainingTvlMin: number;
+  trainingTvlMax: number;
 }
 
-function valueDesign(
-  protocol: Protocol,
-  fit: Pick<ValueFit, "xCenter" | "categoryTerms" | "kind">,
-): number[] {
-  const row = [1, capLogTvl(protocol) - fit.xCenter];
-  if (fit.kind === "huber_category_curve") {
-    const category = categoryKey(protocol);
-    for (const term of fit.categoryTerms) {
-      row.push(category === term ? 1 : 0);
-    }
-  }
-  return row;
+function logTvlOf(protocol: Protocol): number {
+  return Math.log10(Math.max(protocol.tvl_usd, 1));
 }
 
-function valueObjective(
-  protocols: Protocol[],
-  trainIndices: number[],
-  fit: Pick<
-    ValueFit,
-    "kind" | "beta" | "xCenter" | "categoryTerms" | "categoryRidge"
-  >,
-  delta: number,
-): number {
-  let objective = 0;
-  for (const index of trainIndices) {
-    const protocol = protocols[index];
-    const design = valueDesign(protocol, fit);
-    const residual = capLogMcap(protocol) - dot(design, fit.beta);
-    objective += huberLoss(residual, delta);
-  }
-  if (fit.kind === "huber_category_curve") {
-    for (let i = 2; i < fit.beta.length; i += 1) {
-      objective += 0.5 * fit.categoryRidge * fit.beta[i] ** 2;
-    }
-  }
-  return objective;
-}
-
-function fitValueModel(
-  protocols: Protocol[],
-  trainIndices: number[],
-  kind: ModelKind,
-): ValueFit {
-  const safeIndices = trainIndices.filter((index) => {
-    const mcap = protocols[index].mcap_usd;
-    return mcap !== null && mcap > 0 && Number.isFinite(mcap);
-  });
-
-  const logTvls = safeIndices.map((index) => capLogTvl(protocols[index]));
-  const residuals = safeIndices.map((index) =>
-    capLogMcap(protocols[index]) - capLogTvl(protocols[index]));
-  const xCenter = median(logTvls);
-  const counts = new Map<string, number>();
-  for (const index of safeIndices) {
-    const key = categoryKey(protocols[index]);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-
-  const categoryTerms = kind === "huber_category_curve"
-    ? [...counts.entries()]
-      .filter(([, count]) => count >= 5)
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([category]) => category)
-    : [];
-
-  const categoryCounts: Record<string, number> = {};
-  for (const [category, count] of [...counts.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))) {
-    categoryCounts[category] = count;
-  }
-
-  const fit: ValueFit = {
-    kind,
-    beta: [],
-    xCenter,
-    categoryTerms,
-    categoryCounts,
-    medianResidual: median(residuals),
-    trainCount: safeIndices.length,
-    minLogTvl: logTvls.length ? Math.min(...logTvls) : 0,
-    maxLogTvl: logTvls.length ? Math.max(...logTvls) : 0,
-    huberDelta: 1.345,
-    categoryRidge: 4,
-    iterations: 0,
-  };
-
-  if (kind === "median_ratio" || safeIndices.length < 2) {
-    fit.beta = [fit.medianResidual, 1];
-    return fit;
-  }
-
-  const dimension = 2 + categoryTerms.length;
-  fit.beta = new Array<number>(dimension).fill(0);
-  fit.beta[0] = median(
-    safeIndices.map((index) =>
-      capLogMcap(protocols[index]) -
-      (capLogTvl(protocols[index]) - xCenter)),
+function fitValueModel(rows: Protocol[], kind: ValueKind): ValueModel {
+  const usable = rows.filter(
+    (protocol) =>
+      protocol.mcap_usd !== null && protocol.mcap_usd > 0 && protocol.tvl_usd > 0,
   );
-  fit.beta[1] = 1;
-
-  let currentObjective = valueObjective(
-    protocols,
-    safeIndices,
-    fit,
-    fit.huberDelta,
-  );
-
-  for (let iteration = 0; iteration < 24; iteration += 1) {
-    fit.iterations = iteration + 1;
-    const hessian = new Float64Array(dimension * dimension);
-    const rhs = new Array<number>(dimension).fill(0);
-
-    for (const index of safeIndices) {
-      const protocol = protocols[index];
-      const design = valueDesign(protocol, fit);
-      const residual = capLogMcap(protocol) - dot(design, fit.beta);
-      const absolute = Math.abs(residual);
-      const weight = absolute <= fit.huberDelta
-        ? 1
-        : fit.huberDelta / Math.max(absolute, 1e-12);
-      const target = capLogMcap(protocol);
-
-      for (let j = 0; j < dimension; j += 1) {
-        rhs[j] += weight * design[j] * target;
-        for (let k = 0; k <= j; k += 1) {
-          hessian[j * dimension + k] +=
-            weight * design[j] * design[k];
-        }
-      }
-    }
-
-    if (kind === "huber_category_curve") {
-      for (let j = 2; j < dimension; j += 1) {
-        hessian[j * dimension + j] += fit.categoryRidge;
-      }
-    }
-    for (let j = 0; j < dimension; j += 1) {
-      for (let k = 0; k < j; k += 1) {
-        hessian[k * dimension + j] = hessian[j * dimension + k];
-      }
-    }
-
-    const candidateBeta = solvePositiveDefinite(hessian, rhs, dimension);
-    if (candidateBeta === null) break;
-
-    let stepSize = 1;
-    let acceptedBeta: number[] | null = null;
-    let acceptedObjective = currentObjective;
-
-    while (stepSize >= 1 / 128) {
-      const trial = fit.beta.map((value, index) =>
-        value + stepSize * (candidateBeta[index] - value));
-      const trialFit = { ...fit, beta: trial };
-      const objective = valueObjective(
-        protocols,
-        safeIndices,
-        trialFit,
-        fit.huberDelta,
+  const xs = usable.map(logTvlOf);
+  const ys = usable.map((protocol) => Math.log10(protocol.mcap_usd as number));
+  const categoryCounts = new Map<string, number>();
+  for (const protocol of usable) {
+    if (protocol.category !== null) {
+      categoryCounts.set(
+        protocol.category,
+        (categoryCounts.get(protocol.category) ?? 0) + 1,
       );
-      if (objective <= currentObjective + 1e-9) {
-        acceptedBeta = trial;
-        acceptedObjective = objective;
+    }
+  }
+  let intercept: number;
+  let slope: number;
+  if (kind === "median_ratio") {
+    slope = 1;
+    intercept = median(ys.map((y, i) => y - xs[i]));
+  } else {
+    // Huber IRLS on log-log with a fixed delta; deterministic iterations.
+    intercept = median(ys);
+    slope = 0.5;
+    for (let iteration = 0; iteration < 60; iteration += 1) {
+      let sw = 0;
+      let swx = 0;
+      let swy = 0;
+      let swxx = 0;
+      let swxy = 0;
+      for (let i = 0; i < xs.length; i += 1) {
+        const residual = ys[i] - (intercept + slope * xs[i]);
+        const weight = Math.abs(residual) <= 0.5 ? 1 : 0.5 / Math.abs(residual);
+        sw += weight;
+        swx += weight * xs[i];
+        swy += weight * ys[i];
+        swxx += weight * xs[i] * xs[i];
+        swxy += weight * xs[i] * ys[i];
+      }
+      const denominator = sw * swxx - swx * swx;
+      if (Math.abs(denominator) < 1e-12) break;
+      const nextSlope = (sw * swxy - swx * swy) / denominator;
+      const nextIntercept = (swy - nextSlope * swx) / sw;
+      if (
+        Math.abs(nextSlope - slope) < 1e-10 &&
+        Math.abs(nextIntercept - intercept) < 1e-10
+      ) {
+        slope = nextSlope;
+        intercept = nextIntercept;
         break;
       }
-      stepSize /= 2;
+      slope = nextSlope;
+      intercept = nextIntercept;
     }
-
-    if (acceptedBeta === null) break;
-    const maximumChange = Math.max(
-      ...acceptedBeta.map((value, index) =>
-        Math.abs(value - fit.beta[index])),
-    );
-    fit.beta = acceptedBeta;
-    const objectiveChange = Math.abs(currentObjective - acceptedObjective);
-    currentObjective = acceptedObjective;
-    if (maximumChange < 1e-7 || objectiveChange < 1e-8) break;
   }
-
-  return fit;
-}
-
-function predictConditionalCap(
-  fit: ValueFit,
-  protocol: Protocol,
-): number {
-  if (fit.kind === "median_ratio") {
-    return safeExp(capLogTvl(protocol) + fit.medianResidual);
+  const categoryEffects = new Map<string, number>();
+  if (kind === "huber_category_curve") {
+    const residualsByCategory = new Map<string, number[]>();
+    usable.forEach((protocol, i) => {
+      if (protocol.category === null) return;
+      const residual = ys[i] - (intercept + slope * xs[i]);
+      const list = residualsByCategory.get(protocol.category) ?? [];
+      list.push(residual);
+      residualsByCategory.set(protocol.category, list);
+    });
+    for (const [category, residuals] of residualsByCategory) {
+      if (residuals.length < 5) continue;
+      // Ridge-style shrinkage toward zero for small categories.
+      const shrink = residuals.length / (residuals.length + 8);
+      categoryEffects.set(category, median(residuals) * shrink);
+    }
   }
-  const design = valueDesign(protocol, fit);
-  return safeExp(dot(design, fit.beta));
-}
-
-function valuePairsMetrics(
-  pairs: MetricPair[],
-): Record<string, number | null> {
-  if (pairs.length === 0) {
-    return {
-      n: 0,
-      median_absolute_log_error: null,
-      median_multiplicative_error: null,
-      within_two_x: null,
-      median_predicted_to_actual_ratio: null,
-      geometric_mean_predicted_to_actual_ratio: null,
-    };
-  }
-
-  const logRatios = pairs.map((pair) =>
-    Math.log(Math.max(1e-12, pair.predicted) /
-      Math.max(1e-12, pair.actual)));
-  const absoluteErrors = logRatios.map(Math.abs);
-  const ratios = pairs.map((pair) =>
-    pair.predicted / Math.max(1e-12, pair.actual));
-  const withinTwo = absoluteErrors.filter((value) =>
-    value <= Math.log(2)).length;
-
+  const tvls = usable.map((protocol) => protocol.tvl_usd);
   return {
-    n: pairs.length,
-    median_absolute_log_error: rounded(median(absoluteErrors)),
-    median_multiplicative_error: rounded(Math.exp(median(absoluteErrors))),
-    within_two_x: rounded(withinTwo / pairs.length),
-    median_predicted_to_actual_ratio: rounded(median(ratios)),
-    geometric_mean_predicted_to_actual_ratio: rounded(
-      safeExp(logRatios.reduce((sum, value) => sum + value, 0) /
-        logRatios.length),
-    ),
+    kind,
+    intercept,
+    slope,
+    categoryEffects,
+    categoryCounts,
+    trainingRows: usable.length,
+    trainingTvlMin: tvls.length ? Math.min(...tvls) : 0,
+    trainingTvlMax: tvls.length ? Math.max(...tvls) : 0,
   };
 }
 
-function valueSelectionScores(
-  protocols: Protocol[],
-  trainIndices: number[],
-  foldCount: number,
-  seed: number,
-): Array<{ kind: ModelKind; mean_absolute_log_error: number | null }> {
-  const folds = Math.max(2, Math.min(foldCount, trainIndices.length));
-  const foldMap = ordinaryFoldMap(trainIndices, folds, seed);
-  const result: Array<{
-    kind: ModelKind;
-    mean_absolute_log_error: number | null;
-  }> = [];
+function predictCap(model: ValueModel, protocol: Protocol): number {
+  const effect =
+    protocol.category === null
+      ? 0
+      : (model.categoryEffects.get(protocol.category) ?? 0);
+  const logCap = model.intercept + model.slope * logTvlOf(protocol) + effect;
+  return clamp(10 ** logCap, 1_000, 5e11);
+}
 
-  for (const kind of VALUE_KINDS) {
-    let errorTotal = 0;
-    let count = 0;
+interface ValueMetrics {
+  n: number;
+  median_absolute_log_error: number;
+  median_multiplicative_factor: number;
+  within_2x_rate: number;
+  median_ratio_bias: number;
+}
 
-    for (let fold = 0; fold < folds; fold += 1) {
-      const validation = indicesInFold(trainIndices, foldMap, fold);
-      const training = indicesOutsideFold(trainIndices, foldMap, fold);
-      if (validation.length === 0 || training.length < 2) continue;
-
-      const fit = fitValueModel(protocols, training, kind);
-      for (const index of validation) {
-        const actual = protocols[index].mcap_usd;
-        if (actual === null || actual <= 0) continue;
-        const predicted = predictConditionalCap(fit, protocols[index]);
-        errorTotal += Math.abs(
-          Math.log(predicted / Math.max(actual, 1e-12)),
-        );
-        count += 1;
-      }
-    }
-
-    result.push({
-      kind,
-      mean_absolute_log_error: count > 0
-        ? rounded(errorTotal / count)
-        : null,
-    });
-  }
-
-  return result;
+function valueMetrics(rows: Protocol[], predictions: number[]): ValueMetrics {
+  const logErrors: number[] = [];
+  const ratios: number[] = [];
+  rows.forEach((protocol, i) => {
+    const actual = protocol.mcap_usd as number;
+    logErrors.push(Math.abs(Math.log10(predictions[i] / actual)));
+    ratios.push(predictions[i] / actual);
+  });
+  const medianLogError = median(logErrors);
+  return {
+    n: rows.length,
+    median_absolute_log_error: rounded(medianLogError, 4),
+    median_multiplicative_factor: rounded(10 ** medianLogError, 2),
+    within_2x_rate: rounded(
+      ratios.filter((ratio) => ratio >= 0.5 && ratio <= 2).length / rows.length,
+      4,
+    ),
+    median_ratio_bias: rounded(median(ratios), 4),
+  };
 }
 
 function selectValueKind(
-  protocols: Protocol[],
-  trainIndices: number[],
-  foldCount: number,
+  rows: Protocol[],
   seed: number,
-): {
-  kind: ModelKind;
-  candidate_scores: Array<{
-    kind: ModelKind;
-    mean_absolute_log_error: number | null;
-  }>;
-} {
-  const scores = valueSelectionScores(
-    protocols,
-    trainIndices,
-    foldCount,
-    seed,
-  );
-  let selected: ModelKind = "median_ratio";
-  let best = Number.POSITIVE_INFINITY;
-
-  for (const score of scores) {
-    const value = score.mean_absolute_log_error;
-    if (value !== null && value < best - 1e-12) {
-      best = value;
-      selected = score.kind;
+): { kind: ValueKind; candidate_error: { kind: ValueKind; median_absolute_log_error: number }[] } {
+  const folds = foldsOf(rows.length, 3, seed);
+  const candidate_error = VALUE_KINDS.map((kind) => {
+    const predictions = new Array<number>(rows.length).fill(0);
+    for (const fold of folds) {
+      const held = new Set(fold);
+      const train = rows.filter((_, i) => !held.has(i));
+      const model = fitValueModel(train, kind);
+      for (const i of fold) predictions[i] = predictCap(model, rows[i]);
     }
-  }
-
-  return { kind: selected, candidate_scores: scores };
+    return {
+      kind,
+      median_absolute_log_error: valueMetrics(rows, predictions)
+        .median_absolute_log_error,
+    };
+  });
+  const best = [...candidate_error].sort(
+    (a, b) =>
+      a.median_absolute_log_error - b.median_absolute_log_error ||
+      VALUE_KINDS.indexOf(a.kind) - VALUE_KINDS.indexOf(b.kind),
+  )[0];
+  return { kind: best.kind, candidate_error };
 }
 
 interface ValueValidation {
-  overall: Record<string, number | null>;
-  by_seed: Array<Record<string, unknown>>;
-  model_selection: {
-    kind: ModelKind;
-    candidate_scores: Array<{
-      kind: ModelKind;
-      mean_absolute_log_error: number | null;
-    }>;
-  };
-  fold_selections: Array<Record<string, unknown>>;
-  oof_predictions: Array<number | null>;
-  combined_pairs: MetricPair[];
+  model: ValueModel;
+  kind: ValueKind;
+  medianFactor: number;
+  evidence: Record<string, unknown>;
 }
 
-function runValueValidation(
-  protocols: Protocol[],
-  valueIndices: number[],
-): ValueValidation {
-  const allPairs: MetricPair[] = [];
-  const bySeed: Array<Record<string, unknown>> = [];
-  const foldSelections: Array<Record<string, unknown>> = [];
-  const predictionSums =
-    new Array<number>(protocols.length).fill(0);
-  const predictionCounts =
-    new Array<number>(protocols.length).fill(0);
-
-  for (const seed of VALUE_SEEDS) {
-    const outerFolds = 5;
-    const foldMap = ordinaryFoldMap(valueIndices, outerFolds, seed);
-    const seedPairs: MetricPair[] = [];
-    const selectedCounts = new Map<ModelKind, number>();
-
-    for (let fold = 0; fold < outerFolds; fold += 1) {
-      const validation = indicesInFold(valueIndices, foldMap, fold);
-      const training = indicesOutsideFold(valueIndices, foldMap, fold);
-      const selection = selectValueKind(
-        protocols,
-        training,
-        3,
-        seed * 19 + fold * 103 + 5,
-      );
-      selectedCounts.set(
-        selection.kind,
-        (selectedCounts.get(selection.kind) ?? 0) + 1,
-      );
-      const fit = fitValueModel(protocols, training, selection.kind);
-
-      for (const index of validation) {
-        const actual = protocols[index].mcap_usd;
-        if (actual === null || actual <= 0) continue;
-        const predicted = predictConditionalCap(fit, protocols[index]);
-        const pair = { actual, predicted };
-        seedPairs.push(pair);
-        allPairs.push(pair);
-        predictionSums[index] += predicted;
-        predictionCounts[index] += 1;
-      }
-
-      foldSelections.push({
-        seed,
-        outer_fold: fold + 1,
-        training_n: training.length,
-        validation_n: validation.length,
-        selected_model: selection.kind,
-        inner_candidate_mean_absolute_log_error:
-          selection.candidate_scores,
-      });
+function validateValueModel(all: Protocol[]): ValueValidation {
+  const rows = all.filter(
+    (protocol) =>
+      protocol.mcap_usd !== null && protocol.mcap_usd > 0 && protocol.tvl_usd > 0,
+  );
+  const pooledRows: Protocol[] = [];
+  const pooledPredictions: number[] = [];
+  const bySeed: Record<string, unknown>[] = [];
+  const kindCounts: Record<string, number> = {};
+  for (const seed of OUTER_SEEDS) {
+    const folds = foldsOf(rows.length, 5, seed);
+    const predictions = new Array<number>(rows.length).fill(0);
+    for (const fold of folds) {
+      const held = new Set(fold);
+      const train = rows.filter((_, i) => !held.has(i));
+      const { kind } = selectValueKind(train, seed + fold[0]);
+      kindCounts[kind] = (kindCounts[kind] ?? 0) + 1;
+      const model = fitValueModel(train, kind);
+      for (const i of fold) predictions[i] = predictCap(model, rows[i]);
     }
-
+    pooledRows.push(...rows);
+    pooledPredictions.push(...predictions);
     bySeed.push({
       seed,
-      outer_folds: outerFolds,
-      metrics: valuePairsMetrics(seedPairs),
-      selected_model_counts: Object.fromEntries(
-        VALUE_KINDS.map((kind) => [
-          kind,
-          selectedCounts.get(kind) ?? 0,
-        ]),
-      ),
+      outer_folds: 5,
+      metrics: valueMetrics(rows, predictions),
     });
   }
-
-  const modelSelection = selectValueKind(
-    protocols,
-    valueIndices,
-    5,
-    515151,
-  );
-
+  const fullSelection = selectValueKind(rows, OUTER_SEEDS[0] + 11);
+  const model = fitValueModel(rows, fullSelection.kind);
+  const pooled = valueMetrics(pooledRows, pooledPredictions);
+  // Expanding-window stress test ordered by tracker date. Outcomes are
+  // same-snapshot values, so this is a stability check, not a backtest.
+  const dated = rows
+    .filter((protocol) => protocol.listed_at !== null)
+    .sort((a, b) => (a.listed_at as string).localeCompare(b.listed_at as string));
+  let stress: Record<string, unknown> = {
+    note: "listed_at-ordered expanding window; same-snapshot outcomes, not a historical backtest",
+    evaluated: 0,
+  };
+  if (dated.length >= 40) {
+    const stressRows: Protocol[] = [];
+    const stressPredictions: number[] = [];
+    const start = Math.floor(dated.length * 0.5);
+    for (let i = start; i < dated.length; i += 1) {
+      const trainModel = fitValueModel(dated.slice(0, i), fullSelection.kind);
+      stressRows.push(dated[i]);
+      stressPredictions.push(predictCap(trainModel, dated[i]));
+    }
+    stress = { ...stress, evaluated: stressRows.length, metrics: valueMetrics(stressRows, stressPredictions) };
+  }
   return {
-    overall: valuePairsMetrics(allPairs),
-    by_seed: bySeed,
-    model_selection: modelSelection,
-    fold_selections: foldSelections,
-    oof_predictions: predictionSums.map((sum, index) =>
-      predictionCounts[index] > 0
-        ? sum / predictionCounts[index]
-        : null),
-    combined_pairs: allPairs,
+    model,
+    kind: fullSelection.kind,
+    medianFactor: pooled.median_multiplicative_factor,
+    evidence: {
+      outcome:
+        "Positive mcap_usd records; fitting and validation use snapshot TVL and category fields.",
+      training_rows: rows.length,
+      model_candidates: [
+        { kind: "median_ratio", description: "Median of log(mcap / TVL), applied as a constant size ratio." },
+        { kind: "huber_size_curve", description: "Huber regression of log market cap on log TVL." },
+        { kind: "huber_category_curve", description: "Huber log-log size curve plus category effects with ridge shrinkage; category effects require at least five training rows." },
+      ],
+      selection:
+        "Nested outer five-fold evaluation repeated with two fixed seeds; inner three-fold selection minimizes median absolute log error.",
+      outer_validation: {
+        folds_per_seed: 5,
+        seeds: OUTER_SEEDS,
+        repeated_oof_predictions: OUTER_SEEDS.length,
+        metrics: pooled,
+        by_seed: bySeed,
+        selected_kind_counts: kindCounts,
+      },
+      full_pool_model_selection: {
+        kind: fullSelection.kind,
+        candidate_error: fullSelection.candidate_error,
+      },
+      listed_at_stress_test: stress,
+    },
   };
 }
 
-function runListedAtStressTest(
-  snapshot: Snapshot,
-  valueIndices: number[],
-): Record<string, unknown> {
-  const dated = valueIndices
-    .map((index) => ({
-      index,
-      timestamp: dateTimestamp(snapshot.protocols[index].listed_at),
-      listed_at: snapshot.protocols[index].listed_at,
-      slug: snapshot.protocols[index].slug,
-    }))
-    .filter((item) => item.timestamp !== null)
-    .sort((a, b) =>
-      (a.timestamp as number) - (b.timestamp as number) ||
-      a.slug.localeCompare(b.slug));
-
-  const definitions = [
-    { label: "first 60% listed -> next 20%", trainEnd: 0.6, testEnd: 0.8 },
-    { label: "first 80% listed -> final 20%", trainEnd: 0.8, testEnd: 1 },
-  ];
-
-  const windows: Array<Record<string, unknown>> = [];
-  for (let windowIndex = 0; windowIndex < definitions.length; windowIndex += 1) {
-    const definition = definitions[windowIndex];
-    const trainEnd = Math.max(
-      2,
-      Math.floor(dated.length * definition.trainEnd),
-    );
-    const testEnd = Math.max(
-      trainEnd,
-      Math.floor(dated.length * definition.testEnd),
-    );
-    const training = dated.slice(0, trainEnd).map((item) => item.index);
-    const validation = dated.slice(trainEnd, testEnd)
-      .map((item) => item.index);
-
-    if (training.length < 12 || validation.length === 0) {
-      windows.push({
-        label: definition.label,
-        training_n: training.length,
-        validation_n: validation.length,
-        metrics: valuePairsMetrics([]),
-        note: "Insufficient dated rows for this split.",
-      });
-      continue;
-    }
-
-    const selection = selectValueKind(
-      snapshot.protocols,
-      training,
-      Math.min(3, training.length),
-      616161 + windowIndex,
-    );
-    const fit = fitValueModel(
-      snapshot.protocols,
-      training,
-      selection.kind,
-    );
-    const pairs: MetricPair[] = [];
-
-    for (const index of validation) {
-      const actual = snapshot.protocols[index].mcap_usd;
-      if (actual === null || actual <= 0) continue;
-      pairs.push({
-        actual,
-        predicted: predictConditionalCap(
-          fit,
-          snapshot.protocols[index],
-        ),
-      });
-    }
-
-    windows.push({
-      label: definition.label,
-      training_n: training.length,
-      validation_n: validation.length,
-      training_listed_at_start: dated[0]?.listed_at ?? null,
-      training_listed_at_end:
-        dated[Math.max(0, trainEnd - 1)]?.listed_at ?? null,
-      validation_listed_at_start: dated[trainEnd]?.listed_at ?? null,
-      validation_listed_at_end:
-        dated[Math.max(trainEnd, testEnd - 1)]?.listed_at ?? null,
-      selected_model: selection.kind,
-      inner_candidate_mean_absolute_log_error:
-        selection.candidate_scores,
-      metrics: valuePairsMetrics(pairs),
-    });
-  }
-
-  return {
-    method:
-      "Expanding splits ordered by DefiLlama listed_at. Features and market-cap outcomes all come from the same snapshot; this is a date-order stress test, not a historical backtest.",
-    dated_market_cap_rows: dated.length,
-    windows,
-  };
-}
-
-/* -------------------------- Bootstrap ranking -------------------------- */
+/* ----------------------- coupled bootstrap ranges ----------------------- */
 
 interface RankRange {
   p10: number;
@@ -1714,77 +846,57 @@ interface RankRange {
 
 function bootstrapRankRanges(
   snapshot: Snapshot,
-  featureRows: number[][],
-  labels: boolean[],
-  peerIndices: number[],
-  valueIndices: number[],
   boardProtocols: Protocol[],
-  classifierLambda: number,
-  valueKind: ModelKind,
-): {
-  bySlug: Map<string, RankRange>;
-  summary: Record<string, unknown>;
-} {
-  const random = seededRandom(BOOTSTRAP_SEED);
-  const peerSet = new Set(peerIndices);
-  const valueSet = new Set(valueIndices);
-  const rankSamples = new Map<string, number[]>();
-
-  for (const protocol of boardProtocols) {
-    rankSamples.set(protocol.slug, []);
-  }
-
+  spec: FeatureSpec,
+  lambda: number,
+  valueKind: ValueKind,
+): { bySlug: Map<string, RankRange>; summary: Record<string, unknown> } {
+  const random = mulberry32(BOOTSTRAP_SEED);
+  const samples = new Map<string, number[]>(
+    boardProtocols.map((protocol) => [protocol.slug, []]),
+  );
+  const all = snapshot.protocols;
   for (let draw = 0; draw < BOOTSTRAP_DRAWS; draw += 1) {
-    const sampled: number[] = [];
-    for (let i = 0; i < snapshot.protocols.length; i += 1) {
-      sampled.push(
-        Math.floor(random() * snapshot.protocols.length),
-      );
+    const resampled: Protocol[] = [];
+    for (let i = 0; i < all.length; i += 1) {
+      resampled.push(all[Math.floor(random() * all.length)]);
     }
-
-    // Both fitting pools are drawn from the same full-snapshot resample.
-    const sampledPeers = sampled.filter((index) => peerSet.has(index));
-    const sampledValues = sampled.filter((index) => valueSet.has(index));
-    const classifier = fitLogistic(
-      featureRows,
-      labels,
-      sampledPeers,
-      classifierLambda,
+    const peerSample = resampled.filter(
+      (protocol) => exclusionReason(protocol) === null,
     );
-    const valueModel = fitValueModel(
-      snapshot.protocols,
-      sampledValues,
-      valueKind,
+    const features = peerSample.map((protocol) =>
+      featureRow(protocol, spec, snapshot.floor_usd),
     );
-
-    const scores = boardProtocols.map((protocol) => {
-      const index = snapshot.protocols.findIndex(
-        (candidate) => candidate.slug === protocol.slug,
-      );
-      const propensity = predictLogistic(classifier, featureRows, index);
-      const cap = predictConditionalCap(valueModel, protocol);
-      return {
+    const labels = peerSample.map((protocol) =>
+      hasTokenRecord(protocol) ? 1 : 0,
+    );
+    if (labels.every((v) => v === labels[0])) continue;
+    const classifier = fitLogistic(features, labels, lambda);
+    const valueModel = fitValueModel(resampled, valueKind);
+    const scores = boardProtocols
+      .map((protocol) => ({
         slug: protocol.slug,
-        score: cap * propensity,
-      };
-    }).sort((a, b) =>
-      b.score - a.score || a.slug.localeCompare(b.slug));
-
-    for (let position = 0; position < scores.length; position += 1) {
-      rankSamples.get(scores[position].slug)?.push(position + 1);
-    }
-  }
-
-  const bySlug = new Map<string, RankRange>();
-  for (const [slug, samples] of rankSamples.entries()) {
-    bySlug.set(slug, {
-      p10: Math.max(1, Math.round(quantile(samples, 0.1))),
-      median: Math.max(1, Math.round(quantile(samples, 0.5))),
-      p90: Math.max(1, Math.round(quantile(samples, 0.9))),
-      draws: samples.length,
+        score:
+          predictCap(valueModel, protocol) *
+          predictLogistic(
+            classifier,
+            featureRow(protocol, spec, snapshot.floor_usd),
+          ),
+      }))
+      .sort((a, b) => b.score - a.score || a.slug.localeCompare(b.slug));
+    scores.forEach((entry, position) => {
+      samples.get(entry.slug)?.push(position + 1);
     });
   }
-
+  const bySlug = new Map<string, RankRange>();
+  for (const [slug, ranks] of samples) {
+    bySlug.set(slug, {
+      p10: Math.max(1, Math.round(quantile(ranks, 0.1))),
+      median: Math.max(1, Math.round(quantile(ranks, 0.5))),
+      p90: Math.max(1, Math.round(quantile(ranks, 0.9))),
+      draws: ranks.length,
+    });
+  }
   return {
     bySlug,
     summary: {
@@ -1802,18 +914,10 @@ function bootstrapRankRanges(
   };
 }
 
-/* -------------------------- Farm scenarios ----------------------------- */
-
-interface FarmStepDefinition {
-  label: string;
-  action: string;
-  hours: number;
-  transactions: number;
-}
+/* --------------------------- farm scenarios ----------------------------- */
 
 function categoryAction(category: string | null): string {
   const value = (category ?? "").toLowerCase();
-
   if (/lend|borrow|credit/.test(value)) {
     return "If the product offers a genuine lending path, test only a small, understood deposit; check liquidation and withdrawal terms first.";
   }
@@ -1829,177 +933,117 @@ function categoryAction(category: string | null): string {
   if (/gaming|nft|social/.test(value)) {
     return "Use one ordinary product feature if available, and record whether it creates genuine usage rather than repeated low-value actions.";
   }
-
   return "Test one ordinary, low-risk product workflow only if it is available and useful; do not treat interaction as evidence of a reward program.";
 }
 
-function buildFarmPlan(
-  protocol: Protocol,
-): {
+function buildFarmPlan(protocol: Protocol): {
   steps: string[];
   economics: Record<string, unknown>;
 } {
-  const definitions: FarmStepDefinition[] = [
-    {
-      label: "Verify",
-      action:
-        "Read the official documentation and verify the domain, chain, and withdrawal route before connecting a wallet.",
-      hours: 0.75,
-      transactions: 0,
-    },
-    {
-      label: "Set limits",
-      action:
-        "Use a separate wallet and a capped test budget; do not borrow or bridge funds solely to pursue a possible incentive.",
-      hours: 0.5,
-      transactions: 0,
-    },
-    {
-      label: "Test one real workflow",
-      action: categoryAction(protocol.category),
-      hours: 1.5,
-      transactions: 2,
-    },
-    {
-      label: "Repeat selectively",
-      action:
-        "Repeat only a useful, low-risk workflow after checking fees and prior results; stop if activity becomes uneconomic.",
-      hours: 1.5,
-      transactions: 2,
-    },
-    {
-      label: "Check public participation",
-      action:
-        "Check public governance, testnet, or feedback paths only if available; do not infer that an incentive program exists.",
-      hours: 0.75,
-      transactions: 0,
-    },
-    {
-      label: "Record and reassess",
-      action:
-        "Record dates, transaction counts, fees, and exit conditions, then reassess after the stated 30-day scenario window.",
-      hours: 0.5,
-      transactions: 0,
-    },
-  ];
-
-  // Per-row scenario inputs, tiered by the protocol's own snapshot fields so
-  // verdicts differentiate instead of repeating one template. Still explicit
-  // scenario assumptions, not measured farm results.
   const chainCount = Math.max(1, protocol.chains.length);
   const category = (protocol.category ?? "").toLowerCase();
-  const txProfile = /dex|exchange|trading|derivative|perpetual/.test(category)
+  const txPerWorkflow = /dex|exchange|trading|derivative|perpetual/.test(category)
     ? 3
     : /lend|borrow|credit|yield|vault/.test(category)
       ? 2
       : 1;
+  // Per-row scenario inputs tiered by the protocol's own snapshot fields,
+  // so verdicts differentiate instead of repeating one template. These
+  // remain explicit scenario assumptions, not measured farm results.
   const assumptions = {
-    ...FARM_BASE_ASSUMPTIONS,
+    ...FARM_BASE,
     capital_usd:
-      protocol.tvl_usd >= 1_000_000_000 ? 2_000
-      : protocol.tvl_usd >= 100_000_000 ? 1_000
-      : protocol.tvl_usd >= 50_000_000 ? 500
-      : 250,
+      protocol.tvl_usd >= 1_000_000_000
+        ? 2_000
+        : protocol.tvl_usd >= 100_000_000
+          ? 1_000
+          : protocol.tvl_usd >= 50_000_000
+            ? 500
+            : 250,
     holding_days:
-      protocol.age_days === null ? 30
-      : protocol.age_days < 180 ? 14
-      : protocol.age_days < 730 ? 30
-      : 45,
+      protocol.age_days === null
+        ? 30
+        : protocol.age_days < 180
+          ? 14
+          : protocol.age_days < 730
+            ? 30
+            : 45,
     gas_usd_per_transaction:
-      FARM_BASE_ASSUMPTIONS.gas_usd_per_transaction *
+      FARM_BASE.gas_usd_per_transaction *
       (protocol.chains.includes("Ethereum") ? 1 : 0.3),
     assumed_eligible_wallets:
-      protocol.tvl_usd >= 1_000_000_000 ? 100_000
-      : protocol.tvl_usd >= 100_000_000 ? 50_000
-      : protocol.tvl_usd >= 50_000_000 ? 20_000
-      : 10_000,
+      protocol.tvl_usd >= 1_000_000_000
+        ? 100_000
+        : protocol.tvl_usd >= 100_000_000
+          ? 50_000
+          : protocol.tvl_usd >= 50_000_000
+            ? 20_000
+            : 10_000,
     row_inputs: {
       capital_tier_basis: "snapshot TVL",
       holding_basis: "snapshot tracking age",
       chain_count: chainCount,
-      category_transactions_per_workflow: txProfile,
+      category_transactions_per_workflow: txPerWorkflow,
     },
   };
-  const scaled = definitions.map((step) => ({
-    ...step,
-    hours: Math.round((step.hours + Math.min(chainCount - 1, 3) * 0.05) * 100) / 100,
-    transactions: step.transactions === 0 ? 0 : txProfile,
-  }));
+  const definitions = [
+    { label: "Verify", action: "Read the official documentation and verify the domain, chain, and withdrawal route before connecting a wallet.", hours: 0.75, transactions: 0 },
+    { label: "Set limits", action: "Use a separate wallet and a capped test budget; do not borrow or bridge funds solely to pursue a possible incentive.", hours: 0.5, transactions: 0 },
+    { label: "Test one real workflow", action: categoryAction(protocol.category), hours: 1.5, transactions: txPerWorkflow },
+    { label: "Repeat selectively", action: "Repeat only a useful, low-risk workflow after checking fees and prior results; stop if activity becomes uneconomic.", hours: 1.5, transactions: txPerWorkflow },
+    { label: "Check public participation", action: "Check public governance, testnet, or feedback paths only if available; do not infer that an incentive program exists.", hours: 0.75, transactions: 0 },
+    { label: "Record and reassess", action: "Record dates, transaction counts, fees, and exit conditions, then reassess after the stated scenario window.", hours: 0.5, transactions: 0 },
+  ];
   let directCost = 0;
   let hours = 0;
   let transactions = 0;
-
-  const steps = scaled.map((step) => {
-    const stepCost = step.transactions * (
-      assumptions.gas_usd_per_transaction +
-      assumptions.protocol_fee_usd_per_transaction
-    );
+  const steps = definitions.map((step) => {
+    const stepHours =
+      Math.round((step.hours + Math.min(chainCount - 1, 3) * 0.05) * 100) / 100;
+    const stepCost =
+      step.transactions *
+      (assumptions.gas_usd_per_transaction +
+        assumptions.protocol_fee_usd_per_transaction);
     directCost += stepCost;
-    hours += step.hours;
+    hours += stepHours;
     transactions += step.transactions;
-
-    const costText = `$${stepCost.toFixed(2)}`;
-    return `${step.label}: ${step.action} Estimated time ${step.hours.toFixed(2)} h; direct cost ${costText} (${step.transactions} assumed transactions).`;
+    return `${step.label}: ${step.action} Estimated time ${stepHours.toFixed(2)} h; direct cost $${stepCost.toFixed(2)} (${step.transactions} assumed transactions).`;
   });
-
   const laborCost = hours * assumptions.labor_value_usd_per_hour;
   const capitalOpportunityCost =
-    assumptions.capital_usd *
-    assumptions.annual_capital_hurdle_rate *
-    assumptions.holding_days / 365;
+    (assumptions.capital_usd *
+      assumptions.annual_capital_hurdle_rate *
+      assumptions.holding_days) /
+    365;
   const riskReserve =
-    assumptions.capital_usd *
-    assumptions.capital_risk_reserve_fraction;
+    assumptions.capital_usd * assumptions.capital_risk_reserve_fraction;
   const totalEconomicCost =
     directCost + laborCost + capitalOpportunityCost + riskReserve;
-
-  const eligibleRewardIfLaunch =
-    assumptions.assumed_reward_pool_usd *
-    assumptions.assumed_unlock_fraction /
-    assumptions.assumed_eligible_wallets;
-
   const expectedRewardIfLaunch =
-    eligibleRewardIfLaunch *
-    assumptions.assumed_eligibility_probability;
-
+    (assumptions.assumed_reward_pool_usd *
+      assumptions.assumed_unlock_fraction *
+      assumptions.assumed_eligibility_probability) /
+    assumptions.assumed_eligible_wallets;
   const expectedReward =
     expectedRewardIfLaunch *
     assumptions.assumed_launch_probability_for_scenario;
-
-  const expectedNet =
-    expectedReward - totalEconomicCost;
+  const expectedNet = expectedReward - totalEconomicCost;
   const netPerHour = hours > 0 ? expectedNet / hours : null;
-
-  const breakevenLaunchProbability =
+  const breakeven =
     expectedRewardIfLaunch > 0
       ? totalEconomicCost / expectedRewardIfLaunch
       : null;
-
   const requiredRewardPool =
-    assumptions.assumed_unlock_fraction *
-      assumptions.assumed_eligibility_probability > 0
-      ? totalEconomicCost *
-        assumptions.assumed_eligible_wallets /
-        (
-          assumptions.assumed_unlock_fraction *
-          assumptions.assumed_eligibility_probability
-        )
-      : null;
-
-  const requiredPoolShareOfFdv =
-    requiredRewardPool === null
-      ? null
-      : requiredRewardPool / assumptions.hypothetical_launch_fdv_usd;
-
-  // Graded by how far the stated scenario is from clearing its own costs:
-  // breakeven <= 1 clears, <= 5 is closest to clearing, otherwise no edge.
+    (totalEconomicCost * assumptions.assumed_eligible_wallets) /
+    (assumptions.assumed_unlock_fraction *
+      assumptions.assumed_eligibility_probability);
+  // Graded by how far the stated scenario is from clearing its own costs.
   const verdict =
-    breakevenLaunchProbability !== null && breakevenLaunchProbability <= 1
+    breakeven !== null && breakeven <= 1
       ? "CLEARS STATED SCENARIO; NOT A REWARD FORECAST"
-      : breakevenLaunchProbability !== null && breakevenLaunchProbability <= 5
+      : breakeven !== null && breakeven <= 5
         ? "WATCH"
         : "NO EDGE";
-
   return {
     steps,
     economics: {
@@ -2019,333 +1063,115 @@ function buildFarmPlan(
       expected_net_usd: rounded(expectedNet, 2),
       expected_net_per_hour_usd: rounded(netPerHour ?? Number.NaN, 2),
       net_per_hour_hurdle_usd: assumptions.net_per_hour_hurdle_usd,
-      breakeven_launch_probability: finiteOrNull(
-        breakevenLaunchProbability ?? Number.NaN,
+      breakeven_launch_probability: finiteOrNull(breakeven ?? Number.NaN),
+      required_reward_pool_usd: finiteOrNull(requiredRewardPool),
+      hypothetical_launch_fdv_usd: assumptions.hypothetical_launch_fdv_usd,
+      required_pool_share_of_hypothetical_fdv: finiteOrNull(
+        requiredRewardPool / assumptions.hypothetical_launch_fdv_usd,
       ),
-      required_reward_pool_usd: finiteOrNull(
-        requiredRewardPool ?? Number.NaN,
-      ),
-      hypothetical_launch_fdv_usd:
-        assumptions.hypothetical_launch_fdv_usd,
-      required_pool_share_of_hypothetical_fdv:
-        finiteOrNull(requiredPoolShareOfFdv ?? Number.NaN),
       reward_pool_and_eligibility_are_scenario_inputs: true,
       assumptions,
     },
   };
 }
 
-/* -------------------------- Board validation --------------------------- */
+/* ------------------------------ board build ----------------------------- */
 
-export function boardIssue(
-  board: unknown,
-  snapshot: Snapshot,
-): string | null {
-  if (!Array.isArray(board)) return "board must be an array";
-  if (snapshot.protocols.length !== 758) {
-    return `expected 758 snapshot protocols, found ${snapshot.protocols.length}`;
-  }
-  if (snapshot.watchlist.length !== 40) {
-    return `expected 40 watchlist slugs, found ${snapshot.watchlist.length}`;
-  }
-  if (board.length < 100) {
-    return `board must contain at least 100 rows, found ${board.length}`;
-  }
-
-  const watchlist = new Set(snapshot.watchlist);
-  const seen = new Set<string>();
-  let previousValue = Number.POSITIVE_INFINITY;
-
-  for (let index = 0; index < board.length; index += 1) {
-    const row = board[index] as Partial<BoardRow> | null;
-    if (!row || typeof row !== "object") {
-      return `board row ${index + 1} is not an object`;
-    }
-    if (row.rank !== index + 1) {
-      return `board rank at position ${index + 1} must be ${index + 1}`;
-    }
-    if (typeof row.slug !== "string" || row.slug.length === 0) {
-      return `board row ${index + 1} has no slug`;
-    }
-    if (seen.has(row.slug)) return `duplicate board slug "${row.slug}"`;
-    seen.add(row.slug);
-
-    if (row.token_status !== "pre-token") {
-      return `board row "${row.slug}" must have token_status "pre-token"`;
-    }
-    if (
-      typeof row.implied_value_usd !== "number" ||
-      !Number.isSafeInteger(row.implied_value_usd) ||
-      row.implied_value_usd <= 0
-    ) {
-      return `board row "${row.slug}" implied_value_usd must be a positive safe integer`;
-    }
-    if (row.implied_value_usd >= previousValue) {
-      return "board must be in strictly descending implied_value_usd order";
-    }
-    previousValue = row.implied_value_usd;
-
-    if (!Array.isArray(row.farm_steps) ||
-        row.farm_steps.length < 3 ||
-        row.farm_steps.length > 12) {
-      return `board row "${row.slug}" must have 3-12 farm steps`;
-    }
-    for (let stepIndex = 0; stepIndex < row.farm_steps.length; stepIndex += 1) {
-      const step = row.farm_steps[stepIndex];
-      if (typeof step !== "string" || step.length < 20 || step.length > 600) {
-        return `board row "${row.slug}" farm step ${stepIndex + 1} must be 20-600 characters`;
-      }
-      if (!/(?:cost|usd|fee|gas)/i.test(step) ||
-          !/(?:time|hour|\bh\b)/i.test(step)) {
-        return `board row "${row.slug}" farm step ${stepIndex + 1} must include cost and time`;
-      }
-    }
-  }
-
-  const missingWatchlist = [...watchlist].filter((slug) => !seen.has(slug));
-  if (missingWatchlist.length > 0) {
-    return `watchlist coverage missing: ${missingWatchlist.join(", ")}`;
-  }
-
-  const expected = expectedBoardProtocols(snapshot);
-  const expectedSet = new Set(expected.map((protocol) => protocol.slug));
-  if (seen.size !== expectedSet.size) {
-    return `board universe mismatch: expected ${expectedSet.size} rows, found ${seen.size}`;
-  }
-  for (const slug of expectedSet) {
-    if (!seen.has(slug)) return `board universe is missing eligible slug "${slug}"`;
-  }
-  for (const slug of seen) {
-    if (!expectedSet.has(slug)) {
-      return `board contains slug "${slug}" outside the eligible pre-token universe`;
-    }
-  }
-
-  return null;
+export interface BoardRow {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
+  token_status: "pre-token";
+  age_days: number | null;
+  implied_value_usd: number;
+  board_source: string;
+  model: Record<string, unknown>;
+  farm_steps: string[];
 }
-
-/* ----------------------------- Main build ------------------------------- */
 
 export function buildRadar(snapshot: Snapshot): {
   board: BoardRow[];
-  radar: RadarPayload;
+  radar: Record<string, unknown>;
 } {
-  if (snapshot.protocols.length !== 758) {
-    throw new Error(
-      `expected 758 snapshot protocols; received ${snapshot.protocols.length}`,
-    );
-  }
-  if (snapshot.watchlist.length !== 40) {
-    throw new Error(
-      `expected 40 watchlist slugs; received ${snapshot.watchlist.length}`,
-    );
-  }
-
-  const protocolIndex = new Map<string, number>();
-  snapshot.protocols.forEach((protocol, index) => {
-    if (protocolIndex.has(protocol.slug)) {
-      throw new Error(`duplicate protocol slug "${protocol.slug}"`);
-    }
-    protocolIndex.set(protocol.slug, index);
-  });
-
   const watchlist = new Set(snapshot.watchlist);
-  for (const slug of watchlist) {
-    const index = protocolIndex.get(slug);
-    if (index === undefined) {
-      throw new Error(`watchlist slug "${slug}" is absent from protocols`);
-    }
-    const protocol = snapshot.protocols[index];
-    if (hasRecordedTokenFields(protocol)) {
-      throw new Error(`watchlist slug "${slug}" has token fields recorded`);
-    }
-    if (isWatchlistExcluded(protocol) !== null) {
-      throw new Error(
-        `watchlist slug "${slug}" violates the structural exclusion rules`,
-      );
-    }
-    if (protocol.tvl_usd < snapshot.floor_usd) {
-      throw new Error(`watchlist slug "${slug}" is below floor_usd`);
-    }
-  }
-
-  const boardProtocols = expectedBoardProtocols(snapshot);
-  if (boardProtocols.length < 100) {
-    throw new Error(
-      `eligible pre-token board has fewer than 100 rows: ${boardProtocols.length}`,
-    );
-  }
-  for (const slug of watchlist) {
-    if (!boardProtocols.some((protocol) => protocol.slug === slug)) {
-      throw new Error(`watchlist slug "${slug}" is not in the eligible board`);
-    }
-  }
-
-  const tokenRecordIndices: number[] = [];
-  const peerIndices: number[] = [];
-  const peerLabels = new Array<boolean>(snapshot.protocols.length).fill(false);
-  const valueIndices: number[] = [];
-
-  for (let index = 0; index < snapshot.protocols.length; index += 1) {
-    const protocol = snapshot.protocols[index];
-    if (hasRecordedTokenFields(protocol)) tokenRecordIndices.push(index);
-
-    if (isWatchlistExcluded(protocol) === null) {
-      peerIndices.push(index);
-      peerLabels[index] = hasRecordedTokenFields(protocol);
-    }
-
-    if (
-      protocol.mcap_usd !== null &&
-      protocol.mcap_usd > 0 &&
-      Number.isFinite(protocol.mcap_usd)
-    ) {
-      valueIndices.push(index);
-    }
-  }
-
-  if (peerIndices.length < 20) {
-    throw new Error("peer pool is too small to fit the propensity model");
-  }
-  if (valueIndices.length < 20) {
-    throw new Error("positive market-cap training pool is too small");
-  }
-
-  const featureSet = makeFeatureSet(snapshot, peerIndices);
-  const propensityValidation = runPropensityValidation(
-    snapshot,
-    featureSet.rows,
-    peerIndices,
-    peerLabels,
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const peerPool = snapshot.protocols.filter(
+    (protocol) => exclusionReason(protocol) === null,
   );
-
-  const fullClassifierSelection = selectClassifierLambda(
-    featureSet.rows,
-    peerLabels,
-    peerIndices,
-    5,
-    424242,
-  );
-  const fullClassifier = fitLogistic(
-    featureSet.rows,
-    peerLabels,
-    peerIndices,
-    fullClassifierSelection.lambda,
-  );
-
-  const valueValidation = runValueValidation(
-    snapshot.protocols,
-    valueIndices,
-  );
-  const selectedValueKind = valueValidation.model_selection.kind;
-  const fullValueModel = fitValueModel(
-    snapshot.protocols,
-    valueIndices,
-    selectedValueKind,
-  );
-  const listedAtStress = runListedAtStressTest(snapshot, valueIndices);
-
+  const boardProtocols = snapshot.protocols.filter((protocol) => {
+    if (watchlist.has(protocol.slug)) return true;
+    return !hasTokenRecord(protocol) && exclusionReason(protocol) === null;
+  });
+  const spec = featureSpec(peerPool);
+  const peer = validatePeerModel(peerPool, spec, snapshot.floor_usd);
+  const value = validateValueModel(snapshot.protocols);
   const bootstrap = bootstrapRankRanges(
     snapshot,
-    featureSet.rows,
-    peerLabels,
-    peerIndices,
-    valueIndices,
     boardProtocols,
-    fullClassifierSelection.lambda,
-    selectedValueKind,
+    spec,
+    peer.selectedLambda,
+    value.kind,
   );
 
-  const fullFitPropensity = new Array<number>(snapshot.protocols.length);
-  for (let index = 0; index < snapshot.protocols.length; index += 1) {
-    fullFitPropensity[index] = predictLogistic(
-      fullClassifier,
-      featureSet.rows,
-      index,
+  const drafts = boardProtocols.map((protocol) => {
+    const propensity =
+      peer.oofBySlug.get(protocol.slug) ??
+      predictLogistic(
+        peer.fullModel,
+        featureRow(protocol, spec, snapshot.floor_usd),
+      );
+    const fullFit = predictLogistic(
+      peer.fullModel,
+      featureRow(protocol, spec, snapshot.floor_usd),
     );
-  }
-
-  const valueRanks = new Map<string, number>();
-  const valueSorted = [...boardProtocols].sort((a, b) =>
-    predictConditionalCap(fullValueModel, b) -
-      predictConditionalCap(fullValueModel, a) ||
-    a.slug.localeCompare(b.slug));
-  valueSorted.forEach((protocol, index) => {
-    valueRanks.set(protocol.slug, index + 1);
+    const cap = predictCap(value.model, protocol);
+    return { protocol, propensity, fullFit, cap, raw: cap * propensity };
   });
+  const valueRank = new Map<string, number>();
+  [...drafts]
+    .sort((a, b) => b.cap - a.cap || a.protocol.slug.localeCompare(b.protocol.slug))
+    .forEach((draft, position) => valueRank.set(draft.protocol.slug, position + 1));
+  drafts.sort(
+    (a, b) => b.raw - a.raw || a.protocol.slug.localeCompare(b.protocol.slug),
+  );
 
-  const draftRows = boardProtocols.map((protocol) => {
-    const index = protocolIndex.get(protocol.slug) as number;
-    const oofPropensity =
-      propensityValidation.oof_predictions[index] ??
-      fullFitPropensity[index];
-    const conditionalCap = predictConditionalCap(fullValueModel, protocol);
-    const rawScore = Math.max(1e-12, conditionalCap * oofPropensity);
-    const range = bootstrap.bySlug.get(protocol.slug) ?? {
-      p10: 1,
-      median: 1,
-      p90: boardProtocols.length,
-      draws: 0,
-    };
-    const farm = buildFarmPlan(protocol);
-    const categorySupport =
-      fullValueModel.categoryCounts[categoryKey(protocol)] ?? 0;
-    const trackingAge = ageDays(protocol, snapshot.as_of);
-    const logTvl = capLogTvl(protocol);
-    const outsideValueTvlRange =
-      logTvl < fullValueModel.minLogTvl ||
-      logTvl > fullValueModel.maxLogTvl;
-
-    return {
-      protocol,
-      index,
-      rawScore,
-      oofPropensity,
-      fullFitPropensity: fullFitPropensity[index],
-      conditionalCap,
-      valueRank: valueRanks.get(protocol.slug) ?? boardProtocols.length,
-      bootstrapRange: range,
-      farm,
-      categorySupport,
-      outsideValueTvlRange,
-      trackingAge,
-    };
-  }).sort((a, b) =>
-    b.rawScore - a.rawScore ||
-    a.protocol.slug.localeCompare(b.protocol.slug));
-
-  let previousImplied = Number.MAX_SAFE_INTEGER;
-  const board: BoardRow[] = [];
-
-  for (let index = 0; index < draftRows.length; index += 1) {
-    const draft = draftRows[index];
-    const roundedRaw = Math.round(draft.rawScore);
-    const boundedRaw = Math.max(
-      1,
-      Math.min(Number.MAX_SAFE_INTEGER - draftRows.length, roundedRaw),
-    );
-    const minimumForRemainingRows = draftRows.length - index;
-    const implied = Math.max(
-      minimumForRemainingRows,
-      Math.min(boundedRaw, previousImplied - 1),
-    );
-    previousImplied = implied;
-
+  let previousImplied = Number.POSITIVE_INFINITY;
+  const board: BoardRow[] = drafts.map((draft, position) => {
     const protocol = draft.protocol;
-    const row: BoardRow = {
-      rank: index + 1,
+    let implied = Math.max(1, Math.round(draft.raw));
+    let adjustment = 0;
+    if (implied >= previousImplied) {
+      adjustment = previousImplied - 1 - implied;
+      implied = previousImplied - 1;
+    }
+    previousImplied = implied;
+    const farm = buildFarmPlan(protocol);
+    const categoryRows =
+      protocol.category === null
+        ? 0
+        : (value.model.categoryCounts.get(protocol.category) ?? 0);
+    return {
+      rank: position + 1,
       slug: protocol.slug,
       name: protocol.name,
       category: protocol.category,
-      chains: [...protocol.chains],
+      chains: protocol.chains,
       tvl_usd: protocol.tvl_usd,
       change_7d: protocol.change_7d,
       mcap_usd: protocol.mcap_usd,
       listed_at: protocol.listed_at,
       gecko_id: protocol.gecko_id,
       symbol: protocol.symbol,
-      token_status: "pre-token",
-      age_days: draft.trackingAge,
+      token_status: "pre-token" as const,
+      age_days: protocol.age_days,
       implied_value_usd: implied,
       board_source: watchlist.has(protocol.slug)
         ? "watchlist"
@@ -2353,242 +1179,178 @@ export function buildRadar(snapshot: Snapshot): {
       model: {
         score_definition:
           "conditional_cap_proxy_usd × cross_fitted_peer_record_propensity",
-        peer_record_propensity: rounded(draft.oofPropensity, 6),
-        full_fit_peer_record_propensity:
-          rounded(draft.fullFitPropensity, 6),
+        peer_record_propensity: rounded(draft.propensity, 6),
+        full_fit_peer_record_propensity: rounded(draft.fullFit, 6),
         propensity_label:
           "Snapshot peer-record propensity; not a future launch probability.",
-        conditional_cap_proxy_usd: rounded(draft.conditionalCap, 2),
-        conditional_cap_model: selectedValueKind,
-        value_rank: draft.valueRank,
-        implied_value_raw_usd: rounded(draft.rawScore, 4),
-        integer_order_adjustment_usd: rounded(
-          implied - Math.round(draft.rawScore),
-          0,
-        ),
-        bootstrap_rank_range: draft.bootstrapRange,
+        conditional_cap_proxy_usd: rounded(draft.cap, 2),
+        conditional_cap_model: value.kind,
+        value_rank: valueRank.get(protocol.slug),
+        implied_value_raw_usd: rounded(draft.raw, 4),
+        integer_order_adjustment_usd: adjustment,
+        bootstrap_rank_range: bootstrap.bySlug.get(protocol.slug),
         value_support: {
-          positive_mcap_training_rows: fullValueModel.trainCount,
-          category_training_rows: draft.categorySupport,
+          positive_mcap_training_rows: value.model.trainingRows,
+          category_training_rows: categoryRows,
           category_effect_used:
-            selectedValueKind === "huber_category_curve" &&
-            draft.categorySupport >= 5,
-          tvl_outside_training_range: draft.outsideValueTvlRange,
-          training_tvl_min_usd: rounded(
-            Math.exp(fullValueModel.minLogTvl),
-            2,
-          ),
-          training_tvl_max_usd: rounded(
-            Math.exp(fullValueModel.maxLogTvl),
-            2,
-          ),
+            protocol.category !== null &&
+            value.model.categoryEffects.has(protocol.category),
+          tvl_outside_training_range:
+            protocol.tvl_usd < value.model.trainingTvlMin ||
+            protocol.tvl_usd > value.model.trainingTvlMax,
+          training_tvl_min_usd: value.model.trainingTvlMin,
+          training_tvl_max_usd: value.model.trainingTvlMax,
         },
-        farm_economics: draft.farm.economics,
+        farm_economics: farm.economics,
         interpretation:
           "Implied value is a ranking key formed from a conditional market-cap proxy and a cross-fitted peer-record propensity. It is not a price, a launch forecast, or an expected future market cap.",
       },
-      farm_steps: draft.farm.steps,
+      farm_steps: farm.steps,
     };
-    board.push(row);
-  }
+  });
 
-  const accounting = buildAccounting(snapshot, board, peerIndices);
-  const peerPositiveCount = peerIndices.filter(
-    (index) => peerLabels[index],
-  ).length;
-
-  const auditRows: Record<string, unknown>[] = snapshot.protocols.map(
-    (protocol, index) => {
-      const recorded = hasRecordedTokenFields(protocol);
-      const exclusion = recorded
-        ? null
-        : isWatchlistExcluded(protocol);
-      const boardRow = board.find((row) => row.slug === protocol.slug);
-      const peerPrediction =
-        propensityValidation.oof_predictions[index];
-      const valuePrediction =
-        valueValidation.oof_predictions[index];
-
-      let auditStatus: string;
-      if (recorded) auditStatus = "token_fields_recorded";
-      else if (exclusion !== null) auditStatus = "excluded_pre_token";
-      else auditStatus = "ranked_pre_token";
-
-      return {
-        slug: protocol.slug,
-        name: protocol.name,
-        category: protocol.category,
-        chains: protocol.chains,
-        tvl_usd: protocol.tvl_usd,
-        change_7d: protocol.change_7d,
-        mcap_usd: protocol.mcap_usd,
-        listed_at: protocol.listed_at,
-        gecko_id: protocol.gecko_id,
-        symbol: protocol.symbol,
-        recorded_any_token_field: recorded,
-        token_record_class: tokenRecordClass(protocol),
-        primary_exclusion_reason: exclusion,
-        audit_status: auditStatus,
-        board_rank: boardRow?.rank ?? null,
-        board_source: boardRow?.board_source ?? null,
-        peer_record_oof_propensity:
-          peerPrediction === null ? null : rounded(peerPrediction, 6),
-        conditional_cap_oof_usd:
-          valuePrediction === null ? null : rounded(valuePrediction, 2),
-      };
-    },
+  const rankBySlug = new Map(board.map((row) => [row.slug, row.rank]));
+  const exclusionCounts: Record<ExclusionReason, number> = {
+    excluded_category: 0,
+    version_suffix: 0,
+    wrapped_or_staked_name: 0,
+    exchange_name_prefix: 0,
+  };
+  let tokenRecorded = 0;
+  let mcapRecorded = 0;
+  let noTokenFields = 0;
+  const auditRows = snapshot.protocols.map((protocol) => {
+    const recorded = hasTokenRecord(protocol);
+    const reason = recorded ? null : exclusionReason(protocol);
+    if (recorded) {
+      tokenRecorded += 1;
+      if (protocol.mcap_usd !== null) mcapRecorded += 1;
+    } else {
+      noTokenFields += 1;
+      if (reason !== null) exclusionCounts[reason] += 1;
+    }
+    const boardRank = rankBySlug.get(protocol.slug) ?? null;
+    return {
+      slug: protocol.slug,
+      name: protocol.name,
+      category: protocol.category,
+      chains: protocol.chains,
+      tvl_usd: protocol.tvl_usd,
+      change_7d: protocol.change_7d,
+      mcap_usd: protocol.mcap_usd,
+      listed_at: protocol.listed_at,
+      gecko_id: protocol.gecko_id,
+      symbol: protocol.symbol,
+      recorded_any_token_field: recorded,
+      token_record_class: recorded
+        ? "token_fields_recorded"
+        : "records_no_token_fields",
+      primary_exclusion_reason: reason,
+      audit_status: recorded
+        ? "token_fields_recorded"
+        : boardRank !== null
+          ? "ranked_pre_token"
+          : "excluded_pre_token",
+      board_rank: boardRank,
+      board_source: watchlist.has(protocol.slug)
+        ? "watchlist"
+        : boardRank !== null
+          ? "eligible_pre_token"
+          : null,
+    };
+  });
+  const excludedTotal = Object.values(exclusionCounts).reduce(
+    (sum, v) => sum + v,
+    0,
   );
-
-  const valueMetrics = valueValidation.overall;
-  const propensityMetrics = propensityValidation.overall;
-  const title =
-    `Token Radar v3 | ${snapshot.protocols.length} accounted, ` +
-    `${board.length} ranked | nested peer-record AUC ` +
-    `${displayNumber(propensityMetrics.auc ?? null)} / Brier ` +
-    `${displayNumber(propensityMetrics.brier ?? null)} | value median factor ` +
-    `x${displayNumber(
-      valueMetrics.median_multiplicative_error ?? null,
-      2,
-    )}`;
-
-  const farmAssumptions = {
-    ...FARM_BASE_ASSUMPTIONS,
-    note:
-      "Illustrative, editable scenario inputs only. No reward program, eligibility, launch probability, gas cost, or reward pool is asserted to exist for any protocol.",
-    calculation:
-      "Expected reward = assumed pool × unlock fraction ÷ eligible wallets × eligibility probability × scenario launch probability. Costs include assumed transaction costs, labor value, capital opportunity cost, and a capital-risk reserve.",
+  const watchlistRanked = board.filter(
+    (row) => row.board_source === "watchlist",
+  ).length;
+  const atOrAboveFloor = board.filter(
+    (row) => row.tvl_usd >= snapshot.floor_usd,
+  ).length;
+  const accounting = {
+    accounted_protocols: snapshot.protocols.length,
+    snapshot_protocols: snapshot.protocols.length,
+    complete:
+      tokenRecorded + excludedTotal + board.length === snapshot.protocols.length,
+    token_records: {
+      any_token_field_recorded: tokenRecorded,
+      mcap_field_recorded: mcapRecorded,
+      other_token_fields_without_mcap: tokenRecorded - mcapRecorded,
+    },
+    records_no_token_fields: noTokenFields,
+    pre_token_primary_exclusion_counts: exclusionCounts,
+    pre_token_primary_excluded_total: excludedTotal,
+    ranked: {
+      total: board.length,
+      watchlist: watchlistRanked,
+      other_structurally_eligible_pre_token: board.length - watchlistRanked,
+      at_or_above_floor: atOrAboveFloor,
+      below_floor: board.length - atOrAboveFloor,
+      floor_applies_to: "supplied watchlist membership only",
+    },
+    peer_pool: {
+      total: peerPool.length,
+      token_fields_recorded: peerPool.filter(hasTokenRecord).length,
+      records_no_token_fields: peerPool.filter((p) => !hasTokenRecord(p)).length,
+      structural_exclusions_applied_to_both_labels: true,
+    },
+    accounting_note:
+      "The categories are mutually exclusive: token fields recorded; otherwise the first structural exclusion; otherwise ranked. 'Records no token fields' describes this snapshot only.",
   };
-
-  const evidence: Record<string, unknown> = {
-    snapshot_integrity: {
-      source: snapshot.source,
-      as_of: snapshot.as_of,
-      snapshot_protocols: snapshot.protocols.length,
-      watchlist_slugs: snapshot.watchlist.length,
-      board_rows: board.length,
-      accounting_complete:
-        accounting.accounted_protocols === snapshot.protocols.length,
-      audit_rows: auditRows.length,
-    },
-    peer_record_validation: {
-      label:
-        "Any non-null mcap_usd, gecko_id, or symbol in the snapshot.",
-      interpretation:
-        "Cross-sectional peer-record propensity only; the snapshot cannot identify a future 12-month launch probability.",
-      peer_pool_n: peerIndices.length,
-      positive_record_rows: peerPositiveCount,
-      negative_record_rows: peerIndices.length - peerPositiveCount,
-      feature_names: featureSet.names,
-      top_category_indicators: featureSet.topCategories,
-      top_chain_indicators: featureSet.topChains,
-      model:
-        "L2-regularized logistic regression; fold-specific standardization; inner-fold Brier selection across three fixed penalties.",
-      outer_validation: {
-        folds_per_seed: 5,
-        seeds: [...CLASSIFIER_SEEDS],
-        repeated_oof_predictions: 2,
-        metrics: propensityMetrics,
-        constant_training_prevalence_baseline:
-          propensityValidation.baseline,
-        by_seed: propensityValidation.by_seed,
-      },
-      full_pool_model_selection:
-        propensityValidation.lambda_selection,
-      full_pool_selected_lambda:
-        fullClassifierSelection.lambda,
-      full_pool_fit: {
-        iterations: fullClassifier.iterations,
-        converged: fullClassifier.converged,
-        fitted_rows: peerIndices.length,
-      },
-      fold_selections: propensityValidation.fold_selections,
-    },
-    conditional_cap_validation: {
-      outcome:
-        "Positive mcap_usd records; fitting and validation use snapshot TVL and category fields.",
-      training_rows: valueIndices.length,
-      model_candidates: [
-        {
-          kind: "median_ratio",
-          description:
-            "Median of log(mcap / TVL), applied as a constant size ratio.",
-        },
-        {
-          kind: "huber_size_curve",
-          description:
-            "Huber regression of log market cap on log TVL.",
-        },
-        {
-          kind: "huber_category_curve",
-          description:
-            "Huber log-log size curve plus category effects with ridge shrinkage; category effects require at least five training rows.",
-        },
-      ],
-      selection:
-        "Nested outer five-fold evaluation repeated with two fixed seeds; inner three-fold selection minimizes mean absolute log error.",
-      outer_validation: {
-        folds_per_seed: 5,
-        seeds: [...VALUE_SEEDS],
-        repeated_oof_predictions: 2,
-        metrics: valueMetrics,
-        by_seed: valueValidation.by_seed,
-      },
-      full_pool_inner_selection: valueValidation.model_selection,
-      full_pool_selected_model: selectedValueKind,
-      full_pool_fit: {
-        training_rows: fullValueModel.trainCount,
-        log_tvl_min: rounded(fullValueModel.minLogTvl),
-        log_tvl_max: rounded(fullValueModel.maxLogTvl),
-        category_effect_terms: fullValueModel.categoryTerms,
-        coefficients: fullValueModel.beta.map((value) => rounded(value, 6)),
-        coefficient_layout:
-          selectedValueKind === "median_ratio"
-            ? ["median_log_mcap_to_tvl"]
-            : [
-                "intercept_at_median_training_log_tvl",
-                "log_tvl_slope",
-                ...fullValueModel.categoryTerms.map(
-                  (category) => `shrunk_category_effect:${category}`,
-                ),
-              ],
-        iterations: fullValueModel.iterations,
-      },
-      listed_at_order_stress_test: listedAtStress,
-      fold_selections: valueValidation.fold_selections,
-      caveat:
-        "All target market caps are from the same snapshot. The listed_at-order splits are a pressure test using tracker dates, not historical backtests.",
-    },
-    rank_uncertainty: bootstrap.summary,
-    farm_scenario: {
-      assumptions: farmAssumptions,
-      verdict_definition:
-        "NO EDGE when scenario expected net is non-positive; WATCH when positive but below the stated hourly hurdle; otherwise POSITIVE SCENARIO. Scenario outputs are not reward forecasts.",
-    },
-    validation_reproducibility: {
-      deterministic: true,
-      random_seeds: {
-        peer_record_outer: [...CLASSIFIER_SEEDS],
-        value_outer: [...VALUE_SEEDS],
-        bootstrap: BOOTSTRAP_SEED,
-        full_pool_classifier_selection: 424242,
-        full_pool_value_selection: 515151,
-      },
-      runtime_computed_from_snapshot: true,
-      external_data_or_network_calls: false,
-    },
-  };
-
-  const radar: RadarPayload = {
+  const peerMetrics = (
+    peer.evidence.outer_validation as Record<string, unknown>
+  ).metrics as BinaryMetrics;
+  const verdictCounts: Record<string, number> = {};
+  for (const row of board) {
+    const verdict = String(
+      (row.model.farm_economics as Record<string, unknown>).verdict,
+    );
+    verdictCounts[verdict] = (verdictCounts[verdict] ?? 0) + 1;
+  }
+  const radar: Record<string, unknown> = {
     schema_version: "token-radar-v3",
-    title,
+    title:
+      `Token Radar v3 | ${snapshot.protocols.length} accounted, ${board.length} ranked | ` +
+      `nested peer-record AUC ${peerMetrics.auc.toFixed(3)} / Brier ${peerMetrics.brier.toFixed(3)} | ` +
+      `value median factor x${value.medianFactor.toFixed(2)}`,
     subtitle:
       "A reproducible offline ranking of protocols whose snapshot records no token fields. Implied value is a research-priority proxy, not a price or a launch prediction.",
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    evidence,
+    evidence: {
+      snapshot_integrity: {
+        source: snapshot.source,
+        as_of: snapshot.as_of,
+        snapshot_protocols: snapshot.protocols.length,
+        watchlist_slugs: snapshot.watchlist.length,
+        board_rows: board.length,
+        accounting_complete: accounting.complete,
+        audit_rows: auditRows.length,
+      },
+      peer_record_validation: peer.evidence,
+      conditional_cap_validation: value.evidence,
+      rank_uncertainty: bootstrap.summary,
+      farm_scenario: {
+        verdict_counts: verdictCounts,
+        note: "Farm verdicts grade explicit scenario assumptions; the snapshot does not establish that a reward or launch will occur.",
+      },
+      validation_reproducibility: {
+        outer_seeds: OUTER_SEEDS,
+        bootstrap_seed: BOOTSTRAP_SEED,
+        deterministic: true,
+        note: "Fixed seeds throughout; rerunning on the same snapshot produces byte-identical board and data files.",
+      },
+    },
     accounting,
-    farm_assumptions: farmAssumptions,
+    farm_assumptions: {
+      ...FARM_BASE,
+      note: "Base scenario inputs; per-row capital, holding window, gas, and eligible-wallet tiers are derived from snapshot TVL, tracking age, and chains, and recorded on each row.",
+      calculation:
+        "expected reward = pool × unlock × eligibility probability / eligible wallets × scenario launch probability; costs = direct transactions + labor + capital opportunity + risk reserve; breakeven = total cost / expected reward if the scenario occurs.",
+    },
     methodology: [
       "The board universe is every pre-token protocol that passes the stated structural exclusions, plus the supplied 40-row watchlist; the floor is not applied to non-watchlist eligible rows.",
       "A protocol is treated as having token fields recorded if any of mcap_usd, gecko_id, or symbol is non-null. That is a snapshot-record label, not proof of token issuance or future issuance.",
@@ -2603,99 +1365,73 @@ export function buildRadar(snapshot: Snapshot): {
     rows: board,
     audit_rows: auditRows,
   };
-
+  void bySlug;
   return { board, radar };
 }
 
-/* ------------------------- Accounting ledger --------------------------- */
+/* --------------------------- board validation --------------------------- */
 
-function buildAccounting(
-  snapshot: Snapshot,
-  board: BoardRow[],
-  peerIndices: number[],
-): Record<string, unknown> {
+export function boardIssue(board: unknown, snapshot: Snapshot): string | null {
+  if (!Array.isArray(board)) return "board must be an array";
+  if (snapshot.protocols.length !== 758) {
+    return `expected 758 snapshot protocols, found ${snapshot.protocols.length}`;
+  }
+  if (snapshot.watchlist.length !== 40) {
+    return `expected 40 watchlist slugs, found ${snapshot.watchlist.length}`;
+  }
+  if (board.length < 100) {
+    return `board must contain at least 100 rows, found ${board.length}`;
+  }
   const watchlist = new Set(snapshot.watchlist);
-  const excluded: Record<string, number> = {
-    excluded_category: 0,
-    version_suffix: 0,
-    wrapped_or_staked_name: 0,
-    exchange_name_prefix: 0,
-  };
-
-  let mcapFieldRecorded = 0;
-  let otherTokenFieldsWithoutMcap = 0;
-  let recordsNoTokenFields = 0;
-  let watchlistRanked = 0;
-  let otherEligibleRanked = 0;
-  let belowFloorRanked = 0;
-  let atOrAboveFloorRanked = 0;
-
-  for (const protocol of snapshot.protocols) {
-    if (hasRecordedTokenFields(protocol)) {
-      if (protocol.mcap_usd === null) otherTokenFieldsWithoutMcap += 1;
-      else mcapFieldRecorded += 1;
-      continue;
+  const seen = new Set<string>();
+  let previousValue = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < board.length; index += 1) {
+    const row = board[index] as Partial<BoardRow> | null;
+    if (!row || typeof row !== "object") {
+      return `board row ${index + 1} is not an object`;
     }
-
-    recordsNoTokenFields += 1;
-    const reason = isWatchlistExcluded(protocol);
-    if (reason !== null) excluded[reason] += 1;
+    if (row.rank !== index + 1) {
+      return `board rank at position ${index + 1} must be ${index + 1}`;
+    }
+    if (typeof row.slug !== "string" || row.slug.length === 0) {
+      return `board row ${index + 1} has no slug`;
+    }
+    if (seen.has(row.slug)) return `duplicate board slug "${row.slug}"`;
+    seen.add(row.slug);
+    if (row.token_status !== "pre-token") {
+      return `board row ${row.slug} token_status must be "pre-token"`;
+    }
+    const implied = row.implied_value_usd;
+    if (
+      typeof implied !== "number" ||
+      !Number.isSafeInteger(implied) ||
+      implied <= 0
+    ) {
+      return `board row ${row.slug} implied_value_usd must be a positive safe integer`;
+    }
+    if (implied >= previousValue) {
+      return "board must be sorted by implied_value_usd descending";
+    }
+    previousValue = implied;
+    if (
+      !Array.isArray(row.farm_steps) ||
+      row.farm_steps.length < 3 ||
+      row.farm_steps.length > 12
+    ) {
+      return `board row ${row.slug} must carry 3-12 farm steps`;
+    }
+    for (const step of row.farm_steps) {
+      if (typeof step !== "string" || step.length < 20 || step.length > 600) {
+        return `board row ${row.slug} farm steps must be 20-600 characters`;
+      }
+    }
   }
-
-  for (const row of board) {
-    if (watchlist.has(row.slug)) watchlistRanked += 1;
-    else otherEligibleRanked += 1;
-
-    if (row.tvl_usd < snapshot.floor_usd) belowFloorRanked += 1;
-    else atOrAboveFloorRanked += 1;
+  for (const slug of watchlist) {
+    if (!seen.has(slug)) return `watchlist slug "${slug}" is missing from the board`;
   }
-
-  const excludedTotal = Object.values(excluded)
-    .reduce((sum, count) => sum + count, 0);
-  const accounted = mcapFieldRecorded +
-    otherTokenFieldsWithoutMcap +
-    excludedTotal +
-    board.length;
-
-  return {
-    accounted_protocols: accounted,
-    snapshot_protocols: snapshot.protocols.length,
-    complete: accounted === snapshot.protocols.length,
-    token_records: {
-      any_token_field_recorded:
-        mcapFieldRecorded + otherTokenFieldsWithoutMcap,
-      mcap_field_recorded: mcapFieldRecorded,
-      other_token_fields_without_mcap: otherTokenFieldsWithoutMcap,
-    },
-    records_no_token_fields: recordsNoTokenFields,
-    pre_token_primary_exclusion_counts: excluded,
-    pre_token_primary_excluded_total: excludedTotal,
-    ranked: {
-      total: board.length,
-      watchlist: watchlistRanked,
-      other_structurally_eligible_pre_token: otherEligibleRanked,
-      at_or_above_floor: atOrAboveFloorRanked,
-      below_floor: belowFloorRanked,
-      floor_applies_to: "supplied watchlist membership only",
-    },
-    peer_pool: {
-      total: peerIndices.length,
-      token_fields_recorded: peerIndices.filter((index) =>
-        hasRecordedTokenFields(snapshot.protocols[index])).length,
-      records_no_token_fields: peerIndices.filter((index) =>
-        !hasRecordedTokenFields(snapshot.protocols[index])).length,
-      structural_exclusions_applied_to_both_labels: true,
-    },
-    accounting_note:
-      "The categories are mutually exclusive: token fields recorded; otherwise the first structural exclusion; otherwise ranked. 'Records no token fields' describes this snapshot only.",
-  };
+  return null;
 }
 
-/* ----------------------------- Data export ----------------------------- */
-
-/**
- * Keep the browser contract simple and deterministic.
- */
-export function dataScript(radar: RadarPayload): string {
+export function dataScript(radar: Record<string, unknown>): string {
   return `window.RADAR=${JSON.stringify(radar)};\n`;
 }
