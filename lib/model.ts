@@ -1,5 +1,5 @@
 /*
- * Token Radar v3 model, written in-session.
+ * Token Radar v4 model, written in-session.
  *
  * Everything below is computed offline from the sealed snapshot at run
  * time: a nested-validated peer-record propensity, a conditional market
@@ -32,10 +32,10 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-const BOOTSTRAP_DRAWS = 128;
+const BOOTSTRAP_DRAWS = 256;
 const BOOTSTRAP_SEED = 7312026;
 const OUTER_SEEDS = [20261213, 8675309];
-const LAMBDAS = [0.1, 1, 10];
+const LAMBDAS = [0.01, 0.03, 0.1, 0.3, 1, 3, 10];
 
 const EXCLUDED_CATEGORIES = new Set([
   "Bridge",
@@ -371,24 +371,92 @@ function fitLogistic(
     0.99,
   );
   weights[0] = Math.log(prevalence / (1 - prevalence));
-  // Full-batch gradient descent with L2 on non-intercept weights; the
-  // problem is small (hundreds of rows, ~27 features) and convex.
-  for (let step = 0; step < 600; step += 1) {
+  // Damped Newton (IRLS) on mean log-loss + lambda/(2n) * ||w[1:]||^2.
+  // The problem is small (hundreds of rows, ~27 features) and convex, so
+  // a second-order solver reaches a verifiable optimum instead of
+  // depending on a fixed gradient-descent step budget; lambda selection
+  // then compares penalties, not optimizer error. Backtracking line
+  // search guarantees the objective never increases.
+  const n = design.length;
+  const objective = (w: number[]): number => {
+    let total = 0;
+    for (let i = 0; i < n; i += 1) {
+      const z = design[i].reduce((sum, v, j) => sum + v * w[j], 0);
+      total += Math.log1p(Math.exp(-Math.abs(z))) + Math.max(z, 0) - labels[i] * z;
+    }
+    let penalty = 0;
+    for (let j = 1; j <= width; j += 1) penalty += w[j] * w[j];
+    return total / n + (lambda / (2 * n)) * penalty;
+  };
+  for (let iteration = 0; iteration < 50; iteration += 1) {
     const gradient = new Array<number>(width + 1).fill(0);
-    for (let i = 0; i < design.length; i += 1) {
+    const hessian: number[][] = Array.from({ length: width + 1 }, () =>
+      new Array<number>(width + 1).fill(0),
+    );
+    for (let i = 0; i < n; i += 1) {
       const z = design[i].reduce((sum, v, j) => sum + v * weights[j], 0);
-      const error = sigmoid(z) - labels[i];
+      const p = sigmoid(z);
+      const error = p - labels[i];
+      const curvature = Math.max(p * (1 - p), 1e-9) / n;
       for (let j = 0; j <= width; j += 1) {
-        gradient[j] += (error * design[i][j]) / design.length;
+        gradient[j] += (error * design[i][j]) / n;
+        for (let k = j; k <= width; k += 1) {
+          hessian[j][k] += curvature * design[i][j] * design[i][k];
+        }
       }
     }
     for (let j = 1; j <= width; j += 1) {
-      gradient[j] += (lambda / design.length) * weights[j];
+      gradient[j] += (lambda / n) * weights[j];
+      hessian[j][j] += lambda / n;
     }
-    const rate = 0.5 / (1 + step / 200);
-    for (let j = 0; j <= width; j += 1) weights[j] -= rate * gradient[j];
+    for (let j = 0; j <= width; j += 1) {
+      for (let k = 0; k < j; k += 1) hessian[j][k] = hessian[k][j];
+      hessian[j][j] += 1e-10;
+    }
+    const gradNorm = Math.max(...gradient.map((v) => Math.abs(v)));
+    if (gradNorm < 1e-7) break;
+    const step = solveLinear(hessian, gradient);
+    if (step === null) break;
+    const current = objective(weights);
+    let scale = 1;
+    let accepted = false;
+    for (let halvings = 0; halvings < 30; halvings += 1) {
+      const candidate = weights.map((w, j) => w - scale * step[j]);
+      if (objective(candidate) <= current) {
+        for (let j = 0; j <= width; j += 1) weights[j] = candidate[j];
+        accepted = true;
+        break;
+      }
+      scale /= 2;
+    }
+    if (!accepted) break;
   }
   return { weights, means, scales };
+}
+
+/* Gaussian elimination with partial pivoting; null when singular. */
+function solveLinear(matrix: number[][], rhs: number[]): number[] | null {
+  const size = rhs.length;
+  const aug = matrix.map((row, i) => [...row, rhs[i]]);
+  for (let col = 0; col < size; col += 1) {
+    let pivot = col;
+    for (let row = col + 1; row < size; row += 1) {
+      if (Math.abs(aug[row][col]) > Math.abs(aug[pivot][col])) pivot = row;
+    }
+    if (Math.abs(aug[pivot][col]) < 1e-12) return null;
+    [aug[col], aug[pivot]] = [aug[pivot], aug[col]];
+    for (let row = col + 1; row < size; row += 1) {
+      const factor = aug[row][col] / aug[col][col];
+      for (let k = col; k <= size; k += 1) aug[row][k] -= factor * aug[col][k];
+    }
+  }
+  const solution = new Array<number>(size).fill(0);
+  for (let row = size - 1; row >= 0; row -= 1) {
+    let sum = aug[row][size];
+    for (let k = row + 1; k < size; k += 1) sum -= aug[row][k] * solution[k];
+    solution[row] = sum / aug[row][row];
+  }
+  return solution;
 }
 
 function predictLogistic(model: LogisticModel, row: number[]): number {
@@ -550,12 +618,22 @@ function validatePeerModel(
       top_category_indicators: spec.topCategories,
       top_chain_indicators: spec.topChains,
       model:
-        "L2-regularized logistic regression; fold-specific standardization; inner-fold Brier selection across three fixed penalties.",
+        "L2-regularized logistic regression solved by damped Newton iterations to a gradient tolerance; fold-specific standardization; inner-fold Brier selection across seven fixed penalties (mean log-loss plus lambda/(2n) squared-norm penalty, intercept unpenalized).",
       outer_validation: {
         folds_per_seed: 5,
         seeds: OUTER_SEEDS,
         repeated_oof_predictions: OUTER_SEEDS.length,
         metrics: binaryMetrics(pooledLabels, pooledScores),
+        // The board scores each row with the mean of its honest OOF
+        // predictions, so report that exact quantity on unique rows
+        // too. Averaging helps Brier by construction; this is a
+        // reporting-definition match, not a separate model improvement.
+        unique_row_averaged_oof_metrics: binaryMetrics(
+          labels,
+          peerPool.map(
+            (protocol) => oofBySlug.get(protocol.slug) as number,
+          ),
+        ),
         constant_training_prevalence_baseline: binaryMetrics(
           pooledLabels,
           pooledBaseline,
@@ -572,12 +650,32 @@ function validatePeerModel(
 
 /* --------------------- conditional cap proxy model ---------------------- */
 
-type ValueKind = "median_ratio" | "huber_size_curve" | "huber_category_curve";
+type ValueKind =
+  | "median_ratio"
+  | "huber_size_curve"
+  | "huber_category_curve"
+  | "huber_category_curve_tight"
+  | "huber_category_curve_loose";
 const VALUE_KINDS: ValueKind[] = [
   "median_ratio",
   "huber_size_curve",
   "huber_category_curve",
+  "huber_category_curve_tight",
+  "huber_category_curve_loose",
 ];
+
+/* Huber tuning constant per candidate; tighter delta downweights
+ * large log residuals sooner. Selection between deltas happens in the
+ * inner folds, never on outer results. */
+function huberDelta(kind: ValueKind): number {
+  if (kind === "huber_category_curve_tight") return 0.25;
+  if (kind === "huber_category_curve_loose") return 1;
+  return 0.5;
+}
+
+function hasCategoryEffects(kind: ValueKind): boolean {
+  return kind.startsWith("huber_category_curve");
+}
 
 interface ValueModel {
   kind: ValueKind;
@@ -616,7 +714,8 @@ function fitValueModel(rows: Protocol[], kind: ValueKind): ValueModel {
     slope = 1;
     intercept = median(ys.map((y, i) => y - xs[i]));
   } else {
-    // Huber IRLS on log-log with a fixed delta; deterministic iterations.
+    // Huber IRLS on log-log; deterministic iterations.
+    const delta = huberDelta(kind);
     intercept = median(ys);
     slope = 0.5;
     for (let iteration = 0; iteration < 60; iteration += 1) {
@@ -627,7 +726,8 @@ function fitValueModel(rows: Protocol[], kind: ValueKind): ValueModel {
       let swxy = 0;
       for (let i = 0; i < xs.length; i += 1) {
         const residual = ys[i] - (intercept + slope * xs[i]);
-        const weight = Math.abs(residual) <= 0.5 ? 1 : 0.5 / Math.abs(residual);
+        const weight =
+          Math.abs(residual) <= delta ? 1 : delta / Math.abs(residual);
         sw += weight;
         swx += weight * xs[i];
         swy += weight * ys[i];
@@ -651,7 +751,7 @@ function fitValueModel(rows: Protocol[], kind: ValueKind): ValueModel {
     }
   }
   const categoryEffects = new Map<string, number>();
-  if (kind === "huber_category_curve") {
+  if (hasCategoryEffects(kind)) {
     const residualsByCategory = new Map<string, number[]>();
     usable.forEach((protocol, i) => {
       if (protocol.category === null) return;
@@ -814,7 +914,9 @@ function validateValueModel(all: Protocol[]): ValueValidation {
       model_candidates: [
         { kind: "median_ratio", description: "Median of log(mcap / TVL), applied as a constant size ratio." },
         { kind: "huber_size_curve", description: "Huber regression of log market cap on log TVL." },
-        { kind: "huber_category_curve", description: "Huber log-log size curve plus category effects with ridge shrinkage; category effects require at least five training rows." },
+        { kind: "huber_category_curve", description: "Huber log-log size curve (delta 0.5) plus category effects with ridge shrinkage; category effects require at least five training rows." },
+        { kind: "huber_category_curve_tight", description: "Same category curve with a tighter Huber delta of 0.25, downweighting large log residuals sooner." },
+        { kind: "huber_category_curve_loose", description: "Same category curve with a looser Huber delta of 1.0, closer to least squares." },
       ],
       selection:
         "Nested outer five-fold evaluation repeated with two fixed seeds; inner three-fold selection minimizes median absolute log error.",
@@ -908,7 +1010,7 @@ function bootstrapRankRanges(
       refit_scope:
         "Each draw refits scaling, logistic coefficients, and the selected value-model coefficients. Model families and the selected full-data lambda are held fixed.",
       interpretation:
-        "Conditional refit rank ranges, not future-rank confidence intervals. A resampled fit may contain a ranked pre-token row with its snapshot label.",
+        "Conditional refit rank ranges under fixed model families and the selected full-data lambda, scored with full-fit refits; they measure resampling stability of the scoring procedure, not future-rank confidence intervals. A resampled fit may contain a ranked pre-token row with its snapshot label.",
       rank_interval: "10th to 90th percentile, with median",
     },
   };
@@ -1310,9 +1412,9 @@ export function buildRadar(snapshot: Snapshot): {
     verdictCounts[verdict] = (verdictCounts[verdict] ?? 0) + 1;
   }
   const radar: Record<string, unknown> = {
-    schema_version: "token-radar-v3",
+    schema_version: "token-radar-v4",
     title:
-      `Token Radar v3 | ${snapshot.protocols.length} accounted, ${board.length} ranked | ` +
+      `Token Radar v4 | ${snapshot.protocols.length} accounted, ${board.length} ranked | ` +
       `nested peer-record AUC ${peerMetrics.auc.toFixed(3)} / Brier ${peerMetrics.brier.toFixed(3)} | ` +
       `value median factor x${value.medianFactor.toFixed(2)}`,
     subtitle:
@@ -1335,7 +1437,9 @@ export function buildRadar(snapshot: Snapshot): {
       rank_uncertainty: bootstrap.summary,
       farm_scenario: {
         verdict_counts: verdictCounts,
-        note: "Farm verdicts grade explicit scenario assumptions; the snapshot does not establish that a reward or launch will occur.",
+        verdict_meaning:
+          "Breakeven is total scenario cost divided by the expected reward if the stated launch scenario occurs, so it reads as the launch probability the scenario would need. At or below 1 the scenario could cover its costs; WATCH (above 1, at most 5) means the conditional reward would need to improve up to fivefold before even a certain launch covered costs; NO EDGE is beyond that. No verdict is a positive-expectation claim.",
+        note: "Farm verdicts grade explicit scenario assumptions; the snapshot does not establish that a reward or launch will occur. Under the stated base scenario no ranked row covers its costs even conditional on launch, which is reported as-is rather than tuned away.",
       },
       validation_reproducibility: {
         outer_seeds: OUTER_SEEDS,
@@ -1357,7 +1461,7 @@ export function buildRadar(snapshot: Snapshot): {
       "The peer pool applies the structural exclusions to all protocols, whether token fields are recorded or not. The fitted propensity is evaluated with nested, repeated out-of-fold predictions.",
       "The conditional cap proxy is fitted only to positive recorded mcap_usd rows. Nested outer validation reports median multiplicative error, two-times coverage, and ratio bias.",
       "The board score is the conditional cap proxy multiplied by the cross-fitted peer-record propensity. Integer adjustments only preserve strict descending board order where rounded scores collide.",
-      "Bootstrap rank ranges come from 128 deterministic coupled full-snapshot resamples and are conditional refit ranges, not forecasts or confidence intervals for future ranks.",
+      "Bootstrap rank ranges come from 256 deterministic coupled full-snapshot resamples and are conditional refit stability ranges under fixed model families, not forecasts or confidence intervals for future ranks.",
       "Farm costs, eligibility, launch chance, unlock, reward-pool size, and participant count are explicit scenario assumptions. The snapshot does not establish that a reward or launch will occur.",
       "The listed_at stress test orders tracker dates but uses same-snapshot outcomes; it must not be read as a historical backtest.",
       "Rows and audit entries preserve snapshot values. Missing token fields mean only that this snapshot records no token fields.",
