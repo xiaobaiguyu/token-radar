@@ -21,19 +21,19 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(
 .brand-mark { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid #59748a; color: var(--accent); font: 700 11px var(--mono); }
 .muted, .as-of, .eyebrow, .th-sub, .table-note, .footer { color: var(--muted); }
 .as-of, .eyebrow, .th-sub { font-size: 11px; letter-spacing: .09em; text-transform: uppercase; }
-.cover { padding: 24px 0 18px; }
+.cover { padding: 16px 0 12px; }
 .eyebrow { margin-bottom: 5px; }
 #sourceTag { margin-left: 8px; color: var(--accent); }
-h1 { margin: 0; font-size: clamp(25px, 3vw, 36px); line-height: 1.15; letter-spacing: -.035em; }
-.subtitle { max-width: 900px; margin: 7px 0 18px; color: #b5c0ca; font-size: 14px; }
+h1 { margin: 0; font-size: clamp(23px, 2.6vw, 32px); line-height: 1.15; letter-spacing: -.035em; }
+.subtitle { max-width: 900px; margin: 6px 0 12px; color: #b5c0ca; font-size: 13px; }
 .evidence-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .metric-card, .panel { border: 1px solid var(--line); background: var(--panel); }
-.metric-card { min-height: 88px; padding: 12px 14px; }
+.metric-card { min-height: 76px; padding: 10px 14px; }
 .metric-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .07em; }
 .metric-value { margin-top: 3px; font: 650 23px/1.2 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.04em; }
 .metric-detail { margin-top: 4px; color: #b0bbc5; font-size: 11px; }
 .integrity-strip { display: flex; flex-wrap: wrap; gap: 0; margin-top: 10px; padding: 0; }
-.integrity-item { flex: 1 1 150px; padding: 9px 13px; border-right: 1px solid var(--line); }
+.integrity-item { flex: 1 1 108px; padding: 8px 10px; border-right: 1px solid var(--line); }
 .integrity-item:last-child { border-right: 0; }
 .integrity-item strong { display: block; font: 600 15px var(--mono); font-variant-numeric: tabular-nums; }
 .integrity-item span { color: var(--muted); font-size: 10px; }
@@ -65,7 +65,33 @@ input::placeholder { color: #788592; }
 .data-table tbody tr { background: #171e26; }
 .data-table tbody tr:hover { background: #202b35; }
 .ranking-table tbody tr { cursor: pointer; }
-.ranking-table { min-width: 980px; }
+.ranking-table { min-width: 860px; }
+/* Every ranking column must fit a 1440px cover screenshot: chains and
+ * category are capped so TVL, cap, propensity, implied value and the
+ * farm verdict never slide off the right edge. */
+.chains-cell { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c4d0d9; }
+.category-cell { max-width: 140px; }
+.sort-button { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; white-space: nowrap; }
+.sort-button:hover, .sort-button.active { color: var(--accent); }
+.self-check { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font: 11px var(--mono); color: var(--muted); }
+.self-check-label { color: var(--accent); text-transform: uppercase; letter-spacing: .07em; }
+.self-check-item.ok { color: var(--good); }
+.self-check-item.fail { color: var(--bad); }
+.receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.receipt > div span { display: block; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+.receipt > div strong { font: 650 19px var(--mono); font-variant-numeric: tabular-nums; }
+.receipt-op { color: var(--muted); font-size: 18px; }
+.whisker-label { margin: 12px 0 5px; color: var(--muted); font-size: 11px; }
+.whisker { position: relative; height: 10px; border: 1px solid var(--line); background: #111820; }
+.whisker-bar { position: absolute; top: 2px; bottom: 2px; background: #3d5a70; }
+.whisker-rank { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--accent); }
+.driver-row { display: grid; grid-template-columns: minmax(150px, 1fr) 140px 52px; align-items: center; gap: 9px; padding: 3px 0; font-size: 11px; }
+.driver-name { font-family: var(--mono); overflow-wrap: anywhere; }
+.driver-track { height: 8px; border: 1px solid var(--line); background: #111820; }
+.driver-bar { display: block; height: 100%; }
+.driver-bar.pos { background: var(--good); }
+.driver-bar.neg { background: var(--bad); }
+.driver-value { font-family: var(--mono); text-align: right; }
 .num { font-family: var(--mono); text-align: right; white-space: nowrap; }
 .protocol-name { min-width: 155px; }
 .protocol-name strong { display: block; font-weight: 600; }

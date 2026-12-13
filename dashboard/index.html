@@ -24,6 +24,7 @@
       <div class="evidence-grid" id="evidenceCards"></div>
 
       <div class="integrity-strip panel" id="integrityStrip" aria-label="Accounting integrity"></div>
+      <div class="self-check" id="selfCheck" aria-label="Board self-check"></div>
       <p class="boundary-note">
         Peer-record propensity is not the probability of a future token launch.
         Implied value is a model proxy, not a token price. “Records no token fields”
@@ -44,6 +45,9 @@
         <label>Category
           <select id="categoryFilter"><option value="">All categories</option></select>
         </label>
+        <label>Chain
+          <select id="chainFilter"><option value="">All chains</option></select>
+        </label>
         <label>Farm verdict
           <select id="verdictFilter"><option value="">All verdicts</option></select>
         </label>
@@ -52,19 +56,24 @@
         </label>
         <label class="check-label"><input id="watchlistFilter" type="checkbox"> Watchlist only</label>
         <button class="button" id="clearFilters" type="button">Reset</button>
+        <button class="button" id="exportCsv" type="button">Export CSV</button>
       </div>
       <div class="table-wrap">
         <table class="data-table ranking-table">
           <thead><tr>
-            <th>Rank<br><span class="th-sub">p10–p90</span></th>
-            <th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th>
-            <th>7d change</th><th>Conditional cap</th><th>Peer-record<br>propensity</th>
-            <th>Implied value</th><th>Farm verdict</th>
+            <th><button class="sort-button" type="button" data-sort="rank">Rank<span class="sort-arrow"></span><br><span class="th-sub">p10–p90</span></button></th>
+            <th>Protocol</th><th>Category</th><th>Chains</th>
+            <th><button class="sort-button" type="button" data-sort="tvl">TVL<span class="sort-arrow"></span></button></th>
+            <th><button class="sort-button" type="button" data-sort="change">7d change<span class="sort-arrow"></span></button></th>
+            <th><button class="sort-button" type="button" data-sort="cap">Conditional cap<span class="sort-arrow"></span></button></th>
+            <th><button class="sort-button" type="button" data-sort="propensity">Peer-record<br>propensity<span class="sort-arrow"></span></button></th>
+            <th><button class="sort-button" type="button" data-sort="implied">Implied value<span class="sort-arrow"></span></button></th>
+            <th>Farm verdict</th>
           </tr></thead>
           <tbody id="rankingBody"></tbody>
         </table>
       </div>
-      <p class="table-note">Select a row for the full model decomposition, scenario assumptions and evidence. Values are snapshot estimates, not investment advice.</p>
+      <p class="table-note">Select a row for the full model decomposition, scenario assumptions and evidence. Column headers sort the board; Reset restores rank order. Values are snapshot estimates, not investment advice.</p>
     </section>
 
     <section class="panel" id="validation">

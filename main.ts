@@ -20,7 +20,8 @@
 //   mkdir -p out
 //   MAKEFUN_OUTPUT_DIR=out node main.ts --input <path-to-snapshot.json>
 //
-// Node 22 or newer, standard library only, nothing to install.
+// Node 22.18 or newer (native TypeScript stripping), standard library
+// only, nothing to install.
 
 import {
   copyFileSync,
@@ -59,7 +60,11 @@ const SCREENSHOT_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 function flagValue(flagName: string, fallback: string): string {
   const argv = process.argv;
   const spacedIndex = argv.indexOf(`--${flagName}`);
-  if (spacedIndex >= 0 && spacedIndex + 1 < argv.length) {
+  if (
+    spacedIndex >= 0 &&
+    spacedIndex + 1 < argv.length &&
+    !argv[spacedIndex + 1]!.startsWith('--')
+  ) {
     return argv[spacedIndex + 1]!;
   }
   const equalsPrefix = `--${flagName}=`;
@@ -107,14 +112,6 @@ if (gateProblem !== null) {
 
 mkdirSync(outputDir, { recursive: true });
 
-// board.json is the machine-readable ranking: one row per protocol,
-// already sorted by implied value, watchlist protocols included.
-writeFileSync(join(outputDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-
-// data.js carries the same board in a form the static dashboard can
-// load from disk with a plain script tag and no fetch call.
-writeFileSync(join(outputDir, 'data.js'), dataScript(radar));
-
 /**
  * Copy every regular file from one flat directory into another.
  * Dotfiles are skipped, subdirectories are ignored, and the names that
@@ -149,6 +146,15 @@ const screenshotFiles = copyFlatDirectory(
   join(outputDir, 'screenshots'),
 );
 
+// Validate the static deliverable before writing any generated file, so
+// a broken dashboard or screenshot set fails without leaving a partial
+// board behind for a scorer to misread.
+for (const required of ['index.html', 'app.css', 'app.js']) {
+  if (!dashboardFiles.includes(required)) {
+    fail(`dashboard/ is missing ${required}`, 1);
+  }
+}
+
 // Three screenshots are part of the deliverable, not decoration: the
 // board, one protocol detail view, and one filtered view.
 if (screenshotFiles.length < 3) {
@@ -167,6 +173,14 @@ for (const screenshotName of screenshotFiles) {
     );
   }
 }
+
+// board.json is the machine-readable ranking: one row per protocol,
+// already sorted by implied value, watchlist protocols included.
+writeFileSync(join(outputDir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+
+// data.js carries the same board in a form the static dashboard can
+// load from disk with a plain script tag and no fetch call.
+writeFileSync(join(outputDir, 'data.js'), dataScript(radar));
 
 // Dossier last, always. It summarises the output tree as it stands, so
 // writing it earlier would describe files that were not finished yet.
