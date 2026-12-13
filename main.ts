@@ -183,7 +183,7 @@ process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols in the snapshot, ` +
     `${snapshot.watchlist.length} on the watchlist, ` +
     `${board.length} rows scored ` +
-    `(${radar.early_size} early, ${radar.live_size} live set aside)\n`,
+    `(${radar.accounting.accounted_protocols} accounted)\n`,
 );
 process.stdout.write(
   `token radar: wrote board.json, data.js, dashboard/ ` +

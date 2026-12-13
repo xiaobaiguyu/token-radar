@@ -1,60 +1,117 @@
 <!doctype html>
-<!--
-  Token Radar dashboard shell.
-
-  This file is deliberately almost empty. The board, the filters, the
-  detail drawer and the model panel are all rendered by app.js from
-  the data.js file that main.ts writes next to this dashboard folder.
-  Keeping the shell static means the page works from disk, offline,
-  with no build step and no network request of any kind.
-
-  Load order matters:
-    1. app.css in the head, so the first paint is already styled.
-    2. ../data.js before app.js, because app.js reads window.RADAR
-       the moment it runs and renders nothing without it.
-    3. app.js last, at the end of the body, so the mount point below
-       already exists when the script looks for it.
--->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta
-    name="description"
-    content="Pre-token DeFi protocols ranked by implied token value, with a farm plan for each one. Offline dashboard built from a sealed DefiLlama snapshot."
-  >
-  <meta name="color-scheme" content="light">
-  <title>Token Radar: pre-token protocols ranked by implied value</title>
+  <meta name="color-scheme" content="dark">
+  <title>Token Radar — Evidence Dashboard</title>
   <link rel="stylesheet" href="app.css">
+  <script src="../data.js"></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
-  <!-- Keyboard users land here first; the link stays hidden until focused. -->
-  <a class="skip" href="#board">Skip to the board</a>
+  <header class="shell masthead">
+    <div class="brand"><span class="brand-mark">TR</span><span>Token Radar <span class="muted">/ evidence dashboard</span></span></div>
+    <div class="as-of" id="asOf"></div>
+  </header>
 
-  <!--
-    The single mount point for the whole dashboard. aria-busy starts
-    true and app.js flips it to false after the first render, so a
-    screen reader waits for the board instead of announcing an
-    empty page. tabindex="-1" lets the skip link move focus here
-    without adding the board to the normal tab order.
-  -->
-  <main id="board" tabindex="-1" aria-busy="true"></main>
+  <main class="shell">
+    <section class="cover">
+      <div class="eyebrow">Snapshot analysis <span id="sourceTag"></span></div>
+      <h1 id="title">Token Radar</h1>
+      <p class="subtitle" id="subtitle"></p>
 
-  <!--
-    Without JavaScript there is no board to show, because every row
-    is computed from data.js. Say that plainly instead of leaving a
-    blank page, and point at board.json, which carries the same
-    ranking in machine-readable form.
-  -->
-  <noscript>
-    <p>
-      Token Radar needs JavaScript to render the board. The same
-      ranking is available without it in board.json, one row per
-      protocol, sorted by implied value.
-    </p>
-  </noscript>
+      <div class="evidence-grid" id="evidenceCards"></div>
 
-  <script src="../data.js"></script>
-  <script src="app.js"></script>
+      <div class="integrity-strip panel" id="integrityStrip" aria-label="Accounting integrity"></div>
+      <p class="boundary-note">
+        Peer-record propensity is not the probability of a future token launch.
+        Implied value is a model proxy, not a token price. “Records no token fields”
+        means no token-related fields were recorded in the snapshot; it does not prove
+        that a protocol has no token.
+      </p>
+    </section>
+
+    <section class="panel ranking-panel" id="ranking">
+      <div class="section-heading">
+        <div><div class="eyebrow">Ranked protocols</div><h2>Evidence-led shortlist</h2></div>
+        <div class="result-count" id="resultCount"></div>
+      </div>
+      <div class="filters">
+        <label class="search-label">Search
+          <input id="rowSearch" type="search" placeholder="Name or slug" autocomplete="off">
+        </label>
+        <label>Category
+          <select id="categoryFilter"><option value="">All categories</option></select>
+        </label>
+        <label>Farm verdict
+          <select id="verdictFilter"><option value="">All verdicts</option></select>
+        </label>
+        <label>Minimum propensity
+          <input id="propensityFilter" type="number" min="0" max="1" step="0.01" placeholder="Any">
+        </label>
+        <label class="check-label"><input id="watchlistFilter" type="checkbox"> Watchlist only</label>
+        <button class="button" id="clearFilters" type="button">Reset</button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table ranking-table">
+          <thead><tr>
+            <th>Rank<br><span class="th-sub">p10–p90</span></th>
+            <th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th>
+            <th>7d change</th><th>Conditional cap</th><th>Peer-record<br>propensity</th>
+            <th>Implied value</th><th>Farm verdict</th>
+          </tr></thead>
+          <tbody id="rankingBody"></tbody>
+        </table>
+      </div>
+      <p class="table-note">Select a row for the full model decomposition, scenario assumptions and evidence. Values are snapshot estimates, not investment advice.</p>
+    </section>
+
+    <section class="panel" id="validation">
+      <div class="section-heading">
+        <div><div class="eyebrow">Validation &amp; methodology</div><h2>How to read the evidence</h2></div>
+      </div>
+      <div class="validation-grid" id="validationContent"></div>
+      <div class="method-grid">
+        <section><h3>Methodology</h3><div id="methodology"></div></section>
+        <section><h3>Farm scenario assumptions</h3><div id="farmAssumptions"></div></section>
+      </div>
+      <p class="boundary-note">All reported model metrics are calculated at runtime from the supplied snapshot and validation procedure. They describe this evaluation setup, not guaranteed out-of-sample performance on future data.</p>
+    </section>
+
+    <section class="panel" id="ledger">
+      <div class="section-heading">
+        <div><div class="eyebrow">Snapshot accounting</div><h2>Full protocol ledger</h2></div>
+        <div class="result-count" id="auditCount"></div>
+      </div>
+      <div class="filters audit-filters">
+        <label class="search-label">Search ledger
+          <input id="auditSearch" type="search" placeholder="Name, slug, category or status" autocomplete="off">
+        </label>
+        <label>Page size
+          <select id="pageSize"><option>25</option><option selected>50</option><option>100</option></select>
+        </label>
+        <div class="pager"><button class="button" id="prevPage" type="button">Previous</button><span id="pageLabel"></span><button class="button" id="nextPage" type="button">Next</button></div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th><th>Token fields</th><th>Record class</th><th>Primary exclusion</th><th>Audit status</th><th>Rank</th></tr></thead>
+          <tbody id="auditBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">Offline snapshot dashboard · No network requests · Open this file directly with <code>file://</code></footer>
+  </main>
+
+  <aside class="drawer" id="detailDrawer" aria-hidden="true">
+    <div class="drawer-backdrop" data-close-drawer></div>
+    <section class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+      <div class="drawer-top"><div><div class="eyebrow">Protocol detail</div><h2 id="detailTitle"></h2></div><button class="icon-button" id="closeDrawer" type="button" aria-label="Close details">×</button></div>
+      <div id="detailContent"></div>
+    </section>
+  </aside>
+
+  <noscript>This offline dashboard requires JavaScript to render the supplied snapshot.</noscript>
 </body>
 </html>
