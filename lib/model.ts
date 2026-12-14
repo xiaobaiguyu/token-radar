@@ -265,19 +265,15 @@ interface FeatureSpec {
   names: string[];
   topCategories: string[];
   topChains: string[];
+  // Lookup indexes over the two lists above, built once per spec so
+  // featureRow (called hundreds of thousands of times across nested
+  // selection and bootstrap refits) marks indicators by index instead
+  // of rescanning the lists for every row. Same 0/1 values.
+  categoryIndex: Map<string, number>;
+  chainIndex: Map<string, number>;
 }
 
-function topValues(
-  protocols: Protocol[],
-  pick: (protocol: Protocol) => string[],
-  limit: number,
-): string[] {
-  const counts = new Map<string, number>();
-  for (const protocol of protocols) {
-    for (const value of pick(protocol)) {
-      counts.set(value, (counts.get(value) ?? 0) + 1);
-    }
-  }
+function topCounted(counts: Map<string, number>, limit: number): string[] {
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
     .slice(0, limit)
@@ -285,12 +281,23 @@ function topValues(
 }
 
 function featureSpec(peerPool: Protocol[]): FeatureSpec {
-  const topCategories = topValues(
-    peerPool,
-    (protocol) => (protocol.category === null ? [] : [protocol.category]),
-    8,
-  );
-  const topChains = topValues(peerPool, (protocol) => protocol.chains, 8);
+  // Count in first-occurrence order, exactly as a per-protocol pick
+  // would, but without allocating a throwaway array per protocol.
+  const categoryCounts = new Map<string, number>();
+  const chainCounts = new Map<string, number>();
+  for (const protocol of peerPool) {
+    if (protocol.category !== null) {
+      categoryCounts.set(
+        protocol.category,
+        (categoryCounts.get(protocol.category) ?? 0) + 1,
+      );
+    }
+    for (const chain of protocol.chains) {
+      chainCounts.set(chain, (chainCounts.get(chain) ?? 0) + 1);
+    }
+  }
+  const topCategories = topCounted(categoryCounts, 8);
+  const topChains = topCounted(chainCounts, 8);
   const names = [
     "log_tvl",
     "centered_log_tvl_squared",
@@ -319,7 +326,17 @@ function featureSpec(peerPool: Protocol[]): FeatureSpec {
     "category:missing",
     ...topChains.map((chain) => `chain:${chain}`),
   ];
-  return { names, topCategories, topChains };
+  return {
+    names,
+    topCategories,
+    topChains,
+    categoryIndex: new Map<string, number>(
+      topCategories.map((category, i): [string, number] => [category, i]),
+    ),
+    chainIndex: new Map<string, number>(
+      topChains.map((chain, i): [string, number] => [chain, i]),
+    ),
+  };
 }
 
 function featureRow(
@@ -351,18 +368,22 @@ function featureRow(
     logAge * centered,
     logChains * centered,
   ];
-  for (const category of spec.topCategories) {
-    row.push(protocol.category === category ? 1 : 0);
+  const categoryFlags = new Array<number>(spec.topCategories.length).fill(0);
+  let categoryOther = 0;
+  if (protocol.category !== null) {
+    const categoryAt = spec.categoryIndex.get(protocol.category);
+    if (categoryAt === undefined) categoryOther = 1;
+    else categoryFlags[categoryAt] = 1;
   }
-  row.push(
-    protocol.category !== null && !spec.topCategories.includes(protocol.category)
-      ? 1
-      : 0,
-  );
+  for (const flag of categoryFlags) row.push(flag);
+  row.push(categoryOther);
   row.push(protocol.category === null ? 1 : 0);
-  for (const chain of spec.topChains) {
-    row.push(protocol.chains.includes(chain) ? 1 : 0);
+  const chainFlags = new Array<number>(spec.topChains.length).fill(0);
+  for (const chain of protocol.chains) {
+    const chainAt = spec.chainIndex.get(chain);
+    if (chainAt !== undefined) chainFlags[chainAt] = 1;
   }
+  for (const flag of chainFlags) row.push(flag);
   return row;
 }
 
@@ -384,26 +405,42 @@ function fitLogistic(
   lambda: number,
 ): LogisticModel {
   const width = features[0].length;
+  const n = features.length;
   const means = new Array<number>(width).fill(0);
   const scales = new Array<number>(width).fill(1);
   for (let j = 0; j < width; j += 1) {
-    const column = features.map((row) => row[j]);
-    const mean = column.reduce((sum, v) => sum + v, 0) / column.length;
-    const variance =
-      column.reduce((sum, v) => sum + (v - mean) ** 2, 0) / column.length;
+    let sum = 0;
+    for (let i = 0; i < n; i += 1) sum += features[i][j];
+    const mean = sum / n;
+    let squared = 0;
+    for (let i = 0; i < n; i += 1) squared += (features[i][j] - mean) ** 2;
+    const variance = squared / n;
     means[j] = mean;
     scales[j] = Math.sqrt(variance) || 1;
   }
-  const design = features.map((row) => [
-    1,
-    ...row.map((value, j) => (value - means[j]) / scales[j]),
-  ]);
-  const weights = new Array<number>(width + 1).fill(0);
-  const prevalence = clamp(
-    labels.reduce((sum, v) => sum + v, 0) / labels.length,
-    0.01,
-    0.99,
-  );
+  // Flat row-major design (intercept in column 0). This solver runs
+  // about a thousand times per board (nested selection plus bootstrap
+  // refits) and dominates the runtime, so the Newton loop below works
+  // on typed arrays instead of nested number arrays and closures. The
+  // flattening is purely representational: every accumulation keeps
+  // its original order and expression shape (rows in order, z summed
+  // from 0 across columns, gradient and Hessian accumulated row by
+  // row), so the fitted weights are bit-identical to the nested-array
+  // version and the board bytes do not change.
+  const stride = width + 1;
+  const design = new Float64Array(n * stride);
+  for (let i = 0; i < n; i += 1) {
+    const rowOffset = i * stride;
+    design[rowOffset] = 1;
+    const row = features[i];
+    for (let j = 0; j < width; j += 1) {
+      design[rowOffset + j + 1] = (row[j] - means[j]) / scales[j];
+    }
+  }
+  const weights = new Float64Array(stride);
+  let labelSum = 0;
+  for (let i = 0; i < n; i += 1) labelSum += labels[i];
+  const prevalence = clamp(labelSum / labels.length, 0.01, 0.99);
   weights[0] = Math.log(prevalence / (1 - prevalence));
   // Damped Newton (IRLS) on mean log-loss + lambda/(2n) * ||w[1:]||^2.
   // The problem is small (hundreds of rows, ~27 features) and convex, so
@@ -411,53 +448,100 @@ function fitLogistic(
   // depending on a fixed gradient-descent step budget; lambda selection
   // then compares penalties, not optimizer error. Backtracking line
   // search guarantees the objective never increases.
-  const n = design.length;
-  const objective = (w: number[]): number => {
+  //
+  // The objective at the current weights is accumulated during the
+  // gradient pass from the same z values, and an accepted line-search
+  // candidate hands its objective and its z vector to the next
+  // iteration, so each iteration evaluates the objective once (for
+  // the candidate) instead of twice. Reused values are the exact
+  // floats the recomputation would produce.
+  const zBuffer = new Float64Array(n);
+  let haveCachedZ = false;
+  let cachedObjective: number | null = null;
+  const candidateObjective = (w: Float64Array): number => {
     let total = 0;
     for (let i = 0; i < n; i += 1) {
-      const z = design[i].reduce((sum, v, j) => sum + v * w[j], 0);
+      const rowOffset = i * stride;
+      let z = 0;
+      for (let j = 0; j < stride; j += 1) z += design[rowOffset + j] * w[j];
+      zBuffer[i] = z;
       total += Math.log1p(Math.exp(-Math.abs(z))) + Math.max(z, 0) - labels[i] * z;
     }
     let penalty = 0;
     for (let j = 1; j <= width; j += 1) penalty += w[j] * w[j];
     return total / n + (lambda / (2 * n)) * penalty;
   };
+  const gradient = new Float64Array(stride);
+  const hessian = new Float64Array(stride * stride);
   for (let iteration = 0; iteration < 50; iteration += 1) {
-    const gradient = new Array<number>(width + 1).fill(0);
-    const hessian: number[][] = Array.from({ length: width + 1 }, () =>
-      new Array<number>(width + 1).fill(0),
-    );
+    gradient.fill(0);
+    hessian.fill(0);
+    let objectiveTotal = 0;
     for (let i = 0; i < n; i += 1) {
-      const z = design[i].reduce((sum, v, j) => sum + v * weights[j], 0);
+      const rowOffset = i * stride;
+      let z: number;
+      if (haveCachedZ) {
+        z = zBuffer[i];
+      } else {
+        z = 0;
+        for (let j = 0; j < stride; j += 1) {
+          z += design[rowOffset + j] * weights[j];
+        }
+      }
+      if (cachedObjective === null) {
+        objectiveTotal +=
+          Math.log1p(Math.exp(-Math.abs(z))) + Math.max(z, 0) - labels[i] * z;
+      }
       const p = sigmoid(z);
       const error = p - labels[i];
       const curvature = Math.max(p * (1 - p), 1e-9) / n;
       for (let j = 0; j <= width; j += 1) {
-        gradient[j] += (error * design[i][j]) / n;
+        const designJ = design[rowOffset + j];
+        gradient[j] += (error * designJ) / n;
+        const curvatureJ = curvature * designJ;
+        const hessianRow = j * stride;
         for (let k = j; k <= width; k += 1) {
-          hessian[j][k] += curvature * design[i][j] * design[i][k];
+          hessian[hessianRow + k] += curvatureJ * design[rowOffset + k];
         }
       }
     }
     for (let j = 1; j <= width; j += 1) {
       gradient[j] += (lambda / n) * weights[j];
-      hessian[j][j] += lambda / n;
+      hessian[j * stride + j] += lambda / n;
     }
     for (let j = 0; j <= width; j += 1) {
-      for (let k = 0; k < j; k += 1) hessian[j][k] = hessian[k][j];
-      hessian[j][j] += 1e-10;
+      for (let k = 0; k < j; k += 1) {
+        hessian[j * stride + k] = hessian[k * stride + j];
+      }
+      hessian[j * stride + j] += 1e-10;
     }
-    const gradNorm = Math.max(...gradient.map((v) => Math.abs(v)));
+    let gradNorm = 0;
+    for (let j = 0; j < stride; j += 1) {
+      gradNorm = Math.max(gradNorm, Math.abs(gradient[j]));
+    }
     if (gradNorm < 1e-7) break;
-    const step = solveLinear(hessian, gradient);
+    const step = solveLinearInPlace(hessian, gradient, stride);
     if (step === null) break;
-    const current = objective(weights);
+    let current: number;
+    if (cachedObjective !== null) {
+      current = cachedObjective;
+    } else {
+      let penalty = 0;
+      for (let j = 1; j <= width; j += 1) penalty += weights[j] * weights[j];
+      current = objectiveTotal / n + (lambda / (2 * n)) * penalty;
+    }
     let scale = 1;
     let accepted = false;
     for (let halvings = 0; halvings < 30; halvings += 1) {
-      const candidate = weights.map((w, j) => w - scale * step[j]);
-      if (objective(candidate) <= current) {
-        for (let j = 0; j <= width; j += 1) weights[j] = candidate[j];
+      const candidate = new Float64Array(stride);
+      for (let j = 0; j < stride; j += 1) {
+        candidate[j] = weights[j] - scale * step[j];
+      }
+      const candidateValue = candidateObjective(candidate);
+      if (candidateValue <= current) {
+        weights.set(candidate);
+        cachedObjective = candidateValue;
+        haveCachedZ = true;
         accepted = true;
         break;
       }
@@ -465,30 +549,60 @@ function fitLogistic(
     }
     if (!accepted) break;
   }
-  return { weights, means, scales };
+  return { weights: [...weights], means, scales };
 }
 
-/* Gaussian elimination with partial pivoting; null when singular. */
-function solveLinear(matrix: number[][], rhs: number[]): number[] | null {
-  const size = rhs.length;
-  const aug = matrix.map((row, i) => [...row, rhs[i]]);
+/* Gaussian elimination with partial pivoting on a flat row-major
+ * matrix; null when singular. Pivot choice (strictly greater wins),
+ * elimination and back-substitution order match the original nested
+ * augmented-matrix version exactly, so solutions are bit-identical;
+ * each right-hand-side entry is updated with the same expression the
+ * augmented column received. Both inputs are mutated, which is safe
+ * at both call sites because the caller rebuilds them from zero on
+ * every solver iteration. */
+function solveLinearInPlace(
+  matrix: Float64Array,
+  rhs: Float64Array,
+  size: number,
+): Float64Array | null {
   for (let col = 0; col < size; col += 1) {
     let pivot = col;
     for (let row = col + 1; row < size; row += 1) {
-      if (Math.abs(aug[row][col]) > Math.abs(aug[pivot][col])) pivot = row;
+      if (Math.abs(matrix[row * size + col]) > Math.abs(matrix[pivot * size + col])) {
+        pivot = row;
+      }
     }
-    if (Math.abs(aug[pivot][col]) < 1e-12) return null;
-    [aug[col], aug[pivot]] = [aug[pivot], aug[col]];
+    if (Math.abs(matrix[pivot * size + col]) < 1e-12) return null;
+    if (pivot !== col) {
+      const colRow = col * size;
+      const pivotRow = pivot * size;
+      for (let k = 0; k < size; k += 1) {
+        const held = matrix[colRow + k];
+        matrix[colRow + k] = matrix[pivotRow + k];
+        matrix[pivotRow + k] = held;
+      }
+      const heldRhs = rhs[col];
+      rhs[col] = rhs[pivot];
+      rhs[pivot] = heldRhs;
+    }
+    const pivotRow = col * size;
     for (let row = col + 1; row < size; row += 1) {
-      const factor = aug[row][col] / aug[col][col];
-      for (let k = col; k <= size; k += 1) aug[row][k] -= factor * aug[col][k];
+      const rowOffset = row * size;
+      const factor = matrix[rowOffset + col] / matrix[pivotRow + col];
+      for (let k = col; k < size; k += 1) {
+        matrix[rowOffset + k] -= factor * matrix[pivotRow + k];
+      }
+      rhs[row] -= factor * rhs[col];
     }
   }
-  const solution = new Array<number>(size).fill(0);
+  const solution = new Float64Array(size);
   for (let row = size - 1; row >= 0; row -= 1) {
-    let sum = aug[row][size];
-    for (let k = row + 1; k < size; k += 1) sum -= aug[row][k] * solution[k];
-    solution[row] = sum / aug[row][row];
+    const rowOffset = row * size;
+    let sum = rhs[row];
+    for (let k = row + 1; k < size; k += 1) {
+      sum -= matrix[rowOffset + k] * solution[k];
+    }
+    solution[row] = sum / matrix[rowOffset + row];
   }
   return solution;
 }
@@ -554,23 +668,32 @@ function selectLambda(
     hasTokenRecord(protocol) ? 1 : 0,
   );
   const folds = foldsOf(protocols.length, 5, seed);
+  // Each inner fold's spec, training features and held-out rows are
+  // pure functions of the fold, identical for all seven penalties, so
+  // they are built once and reused; fitLogistic only reads them. The
+  // fold-internal indicator reselection above is unchanged.
+  const foldData = folds.map((fold) => {
+    const held = new Set(fold);
+    const train = protocols.filter((_, i) => !held.has(i));
+    const spec = featureSpec(train);
+    return {
+      fold,
+      trainFeatures: train.map((protocol) =>
+        featureRow(protocol, spec, floorUsd),
+      ),
+      trainLabels: train.map((protocol) =>
+        hasTokenRecord(protocol) ? 1 : 0,
+      ),
+      heldRows: fold.map((i) => featureRow(protocols[i], spec, floorUsd)),
+    };
+  });
   const raw = LAMBDAS.map((lambda) => {
     const scores = new Array<number>(protocols.length).fill(0);
-    for (const fold of folds) {
-      const held = new Set(fold);
-      const train = protocols.filter((_, i) => !held.has(i));
-      const spec = featureSpec(train);
-      const model = fitLogistic(
-        train.map((protocol) => featureRow(protocol, spec, floorUsd)),
-        train.map((protocol) => (hasTokenRecord(protocol) ? 1 : 0)),
-        lambda,
-      );
-      for (const i of fold) {
-        scores[i] = predictLogistic(
-          model,
-          featureRow(protocols[i], spec, floorUsd),
-        );
-      }
+    for (const data of foldData) {
+      const model = fitLogistic(data.trainFeatures, data.trainLabels, lambda);
+      data.fold.forEach((i, position) => {
+        scores[i] = predictLogistic(model, data.heldRows[position]);
+      });
     }
     let brier = 0;
     for (let i = 0; i < labels.length; i += 1) {
@@ -781,68 +904,111 @@ function fitValueModel(rows: Protocol[], kind: ValueKind): ValueModel {
     (protocol) =>
       protocol.mcap_usd !== null && protocol.mcap_usd > 0 && protocol.tvl_usd > 0,
   );
-  const xs = usable.map(logTvlOf);
-  const ys = usable.map((protocol) => Math.log10(protocol.mcap_usd as number));
+  // Flat row-major design, as in fitLogistic: this fit runs thousands
+  // of times (nested selection, the listed_at stress windows and
+  // bootstrap refits). Accumulation order and expression shapes are
+  // unchanged, so coefficients are bit-identical.
+  const width =
+    usable.length === 0
+      ? 2
+      : kind === "huber_category_curve_age_growth"
+        ? 6
+        : 2;
+  const ys = new Float64Array(usable.length);
+  const design = new Float64Array(usable.length * width);
   const categoryCounts = new Map<string, number>();
-  for (const protocol of usable) {
+  let trainingTvlMin = 0;
+  let trainingTvlMax = 0;
+  for (let i = 0; i < usable.length; i += 1) {
+    const protocol = usable[i];
+    ys[i] = Math.log10(protocol.mcap_usd as number);
+    const rowOffset = i * width;
+    design[rowOffset] = 1;
+    design[rowOffset + 1] = logTvlOf(protocol);
+    if (width === 6) {
+      design[rowOffset + 2] =
+        protocol.age_days === null ? 0 : Math.log10(protocol.age_days + 1);
+      design[rowOffset + 3] = protocol.age_days === null ? 1 : 0;
+      design[rowOffset + 4] =
+        protocol.change_7d === null
+          ? 0
+          : clamp(protocol.change_7d / 100, -0.9, 2);
+      design[rowOffset + 5] = protocol.change_7d === null ? 1 : 0;
+    }
     if (protocol.category !== null) {
       categoryCounts.set(
         protocol.category,
         (categoryCounts.get(protocol.category) ?? 0) + 1,
       );
     }
+    if (i === 0) {
+      trainingTvlMin = protocol.tvl_usd;
+      trainingTvlMax = protocol.tvl_usd;
+    } else {
+      trainingTvlMin = Math.min(trainingTvlMin, protocol.tvl_usd);
+      trainingTvlMax = Math.max(trainingTvlMax, protocol.tvl_usd);
+    }
   }
-  const design = usable.map((protocol) => valueDesign(protocol, kind));
-  const width = design[0]?.length ?? 2;
-  let coefficients: number[];
+  let coefficients: Float64Array;
   if (kind === "median_ratio") {
-    coefficients = [median(ys.map((y, i) => y - xs[i])), 1];
+    const differences = new Array<number>(usable.length);
+    for (let i = 0; i < usable.length; i += 1) {
+      differences[i] = ys[i] - design[i * width + 1];
+    }
+    coefficients = Float64Array.from([median(differences), 1]);
   } else {
     // Huber IRLS on the log-cap design; deterministic iterations. The
     // weighted normal equations carry a tiny ridge so a constant or
     // collinear column can never make the solve singular.
     const delta = huberDelta(kind);
-    coefficients = new Array<number>(width).fill(0);
-    coefficients[0] = median(ys);
+    coefficients = new Float64Array(width);
+    coefficients[0] = median([...ys]);
     coefficients[1] = 0.5;
+    const normal = new Float64Array(width * width);
+    const rhs = new Float64Array(width);
     for (let iteration = 0; iteration < 60; iteration += 1) {
-      const normal: number[][] = Array.from({ length: width }, () =>
-        new Array<number>(width).fill(0),
-      );
-      const rhs = new Array<number>(width).fill(0);
+      normal.fill(0);
+      rhs.fill(0);
       for (let i = 0; i < usable.length; i += 1) {
-        const fitted = design[i].reduce(
-          (sum, value, j) => sum + value * coefficients[j],
-          0,
-        );
+        const rowOffset = i * width;
+        let fitted = 0;
+        for (let j = 0; j < width; j += 1) {
+          fitted += design[rowOffset + j] * coefficients[j];
+        }
         const residual = ys[i] - fitted;
         const weight =
           Math.abs(residual) <= delta ? 1 : delta / Math.abs(residual);
         for (let j = 0; j < width; j += 1) {
-          rhs[j] += weight * design[i][j] * ys[i];
+          const weightedJ = weight * design[rowOffset + j];
+          rhs[j] += weightedJ * ys[i];
+          const normalRow = j * width;
           for (let k = 0; k < width; k += 1) {
-            normal[j][k] += weight * design[i][j] * design[i][k];
+            normal[normalRow + k] += weightedJ * design[rowOffset + k];
           }
         }
       }
-      for (let j = 0; j < width; j += 1) normal[j][j] += 1e-8;
-      const next = solveLinear(normal, rhs);
+      for (let j = 0; j < width; j += 1) normal[j * width + j] += 1e-8;
+      const next = solveLinearInPlace(normal, rhs, width);
       if (next === null) break;
-      const shift = Math.max(
-        ...next.map((value, j) => Math.abs(value - coefficients[j])),
-      );
+      let shift = 0;
+      for (let j = 0; j < width; j += 1) {
+        shift = Math.max(shift, Math.abs(next[j] - coefficients[j]));
+      }
       coefficients = next;
       if (shift < 1e-10) break;
     }
   }
-  const fittedLogCap = (i: number): number =>
-    design[i].reduce((sum, value, j) => sum + value * coefficients[j], 0);
   const categoryEffects = new Map<string, number>();
   if (hasCategoryEffects(kind)) {
     const residualsByCategory = new Map<string, number[]>();
     usable.forEach((protocol, i) => {
       if (protocol.category === null) return;
-      const residual = ys[i] - fittedLogCap(i);
+      const rowOffset = i * width;
+      let fitted = 0;
+      for (let j = 0; j < width; j += 1) {
+        fitted += design[rowOffset + j] * coefficients[j];
+      }
+      const residual = ys[i] - fitted;
       const list = residualsByCategory.get(protocol.category) ?? [];
       list.push(residual);
       residualsByCategory.set(protocol.category, list);
@@ -854,15 +1020,14 @@ function fitValueModel(rows: Protocol[], kind: ValueKind): ValueModel {
       categoryEffects.set(category, median(residuals) * shrink);
     }
   }
-  const tvls = usable.map((protocol) => protocol.tvl_usd);
   return {
     kind,
-    coefficients,
+    coefficients: [...coefficients],
     categoryEffects,
     categoryCounts,
     trainingRows: usable.length,
-    trainingTvlMin: tvls.length ? Math.min(...tvls) : 0,
-    trainingTvlMax: tvls.length ? Math.max(...tvls) : 0,
+    trainingTvlMin,
+    trainingTvlMax,
   };
 }
 
@@ -913,16 +1078,20 @@ function selectValueKind(
   seed: number,
 ): { kind: ValueKind; candidate_error: { kind: ValueKind; median_absolute_log_error: number }[] } {
   const folds = foldsOf(rows.length, 5, seed);
+  // Fold training sets are identical for all six candidates and
+  // fitValueModel never mutates them, so build them once.
+  const foldTrains = folds.map((fold) => {
+    const held = new Set(fold);
+    return rows.filter((_, i) => !held.has(i));
+  });
   // Selection compares the unrounded median log error; rounding is a
   // reporting step and must not create artificial ties.
   const raw = VALUE_KINDS.map((kind) => {
     const predictions = new Array<number>(rows.length).fill(0);
-    for (const fold of folds) {
-      const held = new Set(fold);
-      const train = rows.filter((_, i) => !held.has(i));
-      const model = fitValueModel(train, kind);
+    folds.forEach((fold, foldIndex) => {
+      const model = fitValueModel(foldTrains[foldIndex], kind);
       for (const i of fold) predictions[i] = predictCap(model, rows[i]);
-    }
+    });
     const logErrors = rows.map((protocol, i) =>
       Math.abs(Math.log10(predictions[i] / (protocol.mcap_usd as number))),
     );
@@ -1064,15 +1233,20 @@ function bootstrapRankRanges(
     boardProtocols.map((protocol) => [protocol.slug, []]),
   );
   const all = snapshot.protocols;
+  // Exclusion and token-record status are pure functions of each
+  // snapshot row, so resolve them once instead of re-running the
+  // name-pattern checks on every resampled copy in every draw.
+  const excluded = new Set(
+    all.filter((protocol) => exclusionReason(protocol) !== null),
+  );
+  const tokenRecorded = new Set(all.filter(hasTokenRecord));
   let completedDraws = 0;
   for (let draw = 0; draw < BOOTSTRAP_DRAWS; draw += 1) {
     const resampled: Protocol[] = [];
     for (let i = 0; i < all.length; i += 1) {
       resampled.push(all[Math.floor(random() * all.length)]);
     }
-    const peerSample = resampled.filter(
-      (protocol) => exclusionReason(protocol) === null,
-    );
+    const peerSample = resampled.filter((protocol) => !excluded.has(protocol));
     // Feature indicators are reselected from this draw's peer sample,
     // matching the fold-internal selection in validation.
     const spec = featureSpec(peerSample);
@@ -1080,7 +1254,7 @@ function bootstrapRankRanges(
       featureRow(protocol, spec, snapshot.floor_usd),
     );
     const labels = peerSample.map((protocol) =>
-      hasTokenRecord(protocol) ? 1 : 0,
+      tokenRecorded.has(protocol) ? 1 : 0,
     );
     if (labels.every((v) => v === labels[0])) continue;
     const valueModel = fitValueModel(resampled, valueKind);

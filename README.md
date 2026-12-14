@@ -32,6 +32,10 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
 
 Open `out/dashboard/index.html` directly in a browser. The dashboard loads `out/data.js` through `../data.js` and makes no network requests. No package installation, web server, external font, or CDN is required.
 
+## Implementation note
+
+The nested selection and the 256 bootstrap refits fit the logistic model about a thousand times per run, and profiling showed that solver dominating the runtime. The Newton and Huber solvers therefore work on flat typed arrays, each line search reuses the accepted candidate's objective and logits instead of recomputing them, and fold-level feature construction is built once per fold instead of once per candidate penalty. Every accumulation keeps its original order and expression shape, so this is a representation change only: on the sealed snapshot the generated `board.json`, `data.js` and `dossier.json` are byte-identical to the previous version's, with the same folds, penalties, bootstrap draws and stopping rules.
+
 ## Determinism check
 
 Run the exact same command twice using the same input and compare output hashes:
