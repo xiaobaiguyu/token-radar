@@ -1,5 +1,5 @@
 /*
- * Token Radar v5 model, written in-session.
+ * Token Radar v6 model, written in-session.
  *
  * Everything below is computed offline from the sealed snapshot at run
  * time: a nested-validated peer-record propensity, a conditional market
@@ -300,6 +300,20 @@ function featureSpec(peerPool: Protocol[]): FeatureSpec {
     "change_7d_missing",
     "log_chain_count",
     "tvl_at_or_above_floor",
+    // Tracking age enters as thresholds as well as a log term: in the
+    // peer pool the recorded-token rate steps up after roughly one,
+    // two and three years on the tracker instead of rising smoothly
+    // in log age, and a pure log term understates that step. The two
+    // interactions let the age and chain-count slopes differ for
+    // large protocols. All six are fixed transforms of snapshot
+    // fields, chosen before validation and refit inside every fold;
+    // none of them uses the label.
+    "tracking_age_at_least_1y",
+    "tracking_age_at_least_2y",
+    "tracking_age_at_least_3y",
+    "log_tracking_age_squared",
+    "log_tracking_age_x_centered_log_tvl",
+    "log_chain_count_x_centered_log_tvl",
     ...topCategories.map((category) => `category:${category}`),
     "category:other",
     "category:missing",
@@ -315,17 +329,27 @@ function featureRow(
 ): number[] {
   const logTvl = Math.log10(Math.max(protocol.tvl_usd, 1));
   const centered = logTvl - 7.5;
+  const logAge =
+    protocol.age_days === null ? 0 : Math.log10(protocol.age_days + 1);
+  const logChains = Math.log10(protocol.chains.length + 1);
+  const ageDays = protocol.age_days ?? -1;
   const row = [
     logTvl,
     centered * centered,
-    protocol.age_days === null ? 0 : Math.log10(protocol.age_days + 1),
+    logAge,
     protocol.age_days === null ? 1 : 0,
     protocol.change_7d === null
       ? 0
       : clamp(protocol.change_7d / 100, -0.9, 2),
     protocol.change_7d === null ? 1 : 0,
-    Math.log10(protocol.chains.length + 1),
+    logChains,
     protocol.tvl_usd >= floorUsd ? 1 : 0,
+    ageDays >= 365 ? 1 : 0,
+    ageDays >= 730 ? 1 : 0,
+    ageDays >= 1095 ? 1 : 0,
+    logAge * logAge,
+    logAge * centered,
+    logChains * centered,
   ];
   for (const category of spec.topCategories) {
     row.push(protocol.category === category ? 1 : 0);
@@ -656,7 +680,7 @@ function validatePeerModel(
       full_pool_top_category_indicators: fullSpec.topCategories,
       full_pool_top_chain_indicators: fullSpec.topChains,
       model:
-        "L2-regularized logistic regression solved by damped Newton iterations to a gradient tolerance; top-category and top-chain indicators reselected inside every training fold (outer and inner), fold-specific standardization, inner-fold Brier selection across seven fixed penalties (mean log-loss plus lambda/(2n) squared-norm penalty, intercept unpenalized).",
+        "L2-regularized logistic regression solved by damped Newton iterations to a gradient tolerance; top-category and top-chain indicators reselected inside every training fold (outer and inner), fold-specific standardization, inner-fold Brier selection across seven fixed penalties (mean log-loss plus lambda/(2n) squared-norm penalty, intercept unpenalized). Tracking age enters as a log term plus fixed one-, two- and three-year threshold indicators and age/size interactions, because the recorded-token rate in the peer pool steps up with years on the tracker rather than rising smoothly in log age; the thresholds are fixed transforms chosen before validation, refit inside every fold, and use no label information.",
       outer_validation: {
         folds_per_seed: 5,
         seeds: OUTER_SEEDS,
@@ -1548,9 +1572,9 @@ export function buildRadar(snapshot: Snapshot): {
     .filter(([verdict]) => verdict.startsWith("CLEARS"))
     .reduce((sum, [, count]) => sum + count, 0);
   const radar: Record<string, unknown> = {
-    schema_version: "token-radar-v5",
+    schema_version: "token-radar-v6",
     title:
-      `Token Radar v5 | ${snapshot.protocols.length} accounted, ${board.length} ranked | ` +
+      `Token Radar v6 | ${snapshot.protocols.length} accounted, ${board.length} ranked | ` +
       `nested peer-record AUC ${peerMetrics.auc.toFixed(3)} / Brier ${peerMetrics.brier.toFixed(3)} | ` +
       `value median factor x${value.medianFactor.toFixed(2)}`,
     subtitle:
